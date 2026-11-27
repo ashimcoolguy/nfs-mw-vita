@@ -2,14 +2,20 @@
 #![allow(unused_imports, dead_code)]
 
 mod backend;
+mod drive;
 mod loader;
 mod sys;
 
 use std::path::Path;
+
 use backend::VitaGlBackend;
-use blackbox_gfx::{Fog, FrameParams, Projection, RenderBackend};
-use glam::{Mat4, Vec3};
+use blackbox_gfx::{FrameParams, Projection, RenderBackend};
+use drive::{DriveState, chase_view};
+use glam::Vec3;
+use nfsmw_sim::InputState;
 use sys::*;
+
+const TRACK: &str = "L2RA";
 
 fn init_vita_runtime() {
     unsafe {
@@ -45,35 +51,34 @@ fn main() {
     let mut backend = VitaGlBackend::new(960, 544);
 
     println!("[NFSMW-VITA] Searching for game data in ux0:data/nfsmw...");
-    let (instances, model_name) = if let Some(dir) = loader::find_game_data() {
-        println!("[NFSMW-VITA] Found game data");
-        match loader::load_car(&mut backend, &dir, "BMWM3GTR") {
-            Ok(model) => {
-                println!(
-                    "[NFSMW-VITA] Loaded car {} with {} instances",
-                    model.name,
-                    model.instances.len()
-                );
-                (model.instances, model.name)
-            }
-            Err(err) => {
-                println!("[NFSMW-VITA] Failed to load car: {err:#}, falling back to test cube");
-                let (_mesh, inst) = loader::create_test_cube(&mut backend);
-                (vec![inst], "Test Cube (Fallback)".to_string())
-            }
+    let Some(dir) = loader::find_game_data() else {
+        println!("[NFSMW-VITA] No game data in ux0:data/nfsmw, nothing to show");
+        return;
+    };
+    println!("[NFSMW-VITA] Found game data");
+
+    let model = match loader::load_car(&mut backend, &dir, "BMWM3GTR") {
+        Ok(model) => {
+            println!("[NFSMW-VITA] Loaded car {} with {} instances", model.name, model.instances.len());
+            model
         }
-    } else {
-        println!("[NFSMW-VITA] No game data in ux0:data/nfsmw, using test cube");
-        let (_mesh, inst) = loader::create_test_cube(&mut backend);
-        (vec![inst], "Test Cube".to_string())
+        Err(err) => {
+            println!("[NFSMW-VITA] Failed to load car: {err:#}");
+            return;
+        }
     };
 
-    println!("[NFSMW-VITA] Scene initialized: {}", model_name);
+    // Garage view instances (static orbit camera) until X enters the drive.
+    let garage_instances = model.instances.clone();
+
+    // The world around the spawn tile.
+    let mut world_instances: Vec<blackbox_gfx::Instance> = Vec::new();
+    let mut drive: Option<DriveState> = None;
 
     let mut pad = SceCtrlData::default();
     let mut frame_count: u64 = 0;
 
-    // Camera orbit parameters (Z-up coordinate system: XY ground plane, +Z height)
+    // Garage camera orbit parameters (Z-up: XY ground plane in car space, rendered as world z-up).
     let mut yaw: f32 = 0.8;
     let mut pitch: f32 = 0.35;
     let mut distance: f32 = 4.5;
@@ -87,40 +92,80 @@ fn main() {
             sceCtrlPeekBufferPositive(0, &mut pad, 1);
         }
 
-        // Left analog stick: orbit yaw & pitch
         let stick_x = (pad.lx as i32) - 128;
         let stick_y = (pad.ly as i32) - 128;
-        if stick_x.abs() > 20 {
-            yaw += (stick_x as f32) * 0.00035;
+
+        let in_drive = drive.is_some();
+
+        // X enters the drive scene, START leaves it back to the garage.
+        if !in_drive && (pad.buttons & SCE_CTRL_CROSS) != 0 {
+            println!("[NFSMW-VITA] Entering drive mode...");
+            let index = nfsmw_data::world::WorldIndex::open(&dir, TRACK);
+            match index {
+                Ok(index) => {
+                    let mut materials = std::collections::HashMap::new();
+                    let tiles: Vec<usize> = index.tiles().take(3).collect();
+                    let meshes = drive::load_track(&mut backend, &dir, &index, &tiles, &mut materials);
+                    println!("[NFSMW-VITA] World: {} instances from {} tiles", meshes.len(), tiles.len());
+                    let centre = index.centre();
+                    let mut state = DriveState::new(&model, [centre[0], centre[1]], [0.0, 1.0]);
+                    world_instances = meshes;
+                    // Drive mode renders the car body through the sim transform.
+                    state.body = model.instances.clone();
+                    drive = Some(state);
+                }
+                Err(e) => println!("[NFSMW-VITA] World index failed: {e:#}"),
+            }
         }
-        if stick_y.abs() > 20 {
-            pitch = (pitch - (stick_y as f32) * 0.00035).clamp(-1.2, 1.2);
+        if in_drive && (pad.buttons & SCE_CTRL_START) != 0 {
+            println!("[NFSMW-VITA] Back to the garage");
+            drive = None;
+            world_instances.clear();
         }
 
-        // D-Pad / Triggers: zoom distance
-        if (pad.buttons & SCE_CTRL_UP) != 0 || (pad.buttons & SCE_CTRL_RTRIGGER) != 0 {
-            distance = (distance - 0.08).max(1.5);
-        }
-        if (pad.buttons & SCE_CTRL_DOWN) != 0 || (pad.buttons & SCE_CTRL_LTRIGGER) != 0 {
-            distance = (distance + 0.08).min(20.0);
+        if let Some(state) = drive.as_mut() {
+            // Left stick: steer (x) and throttle/brake (y); X gas, square brake, R handbrake.
+            let mut input = nfsmw_sim::InputState::default();
+            input.steer = (stick_x as f32 / 128.0).clamp(-1.0, 1.0);
+            input.throttle = if (pad.buttons & SCE_CTRL_CROSS) != 0 { 1.0 } else { 0.0 };
+            input.brake = if (pad.buttons & SCE_CTRL_SQUARE) != 0 { 1.0 } else { 0.0 };
+            input.handbrake = if (pad.buttons & SCE_CTRL_RTRIGGER) != 0 { 1.0 } else { 0.0 };
+            for _ in 0..2 {
+                state.step(&input);
+            }
+        } else {
+            // Garage camera: stick orbits, D-Pad / triggers zoom, triangle resets.
+            if stick_x.abs() > 20 {
+                yaw += (stick_x as f32) * 0.00035;
+            }
+            if stick_y.abs() > 20 {
+                pitch = (pitch - (stick_y as f32) * 0.00035).clamp(-1.2, 1.2);
+            }
+            if (pad.buttons & SCE_CTRL_UP) != 0 || (pad.buttons & SCE_CTRL_RTRIGGER) != 0 {
+                distance = (distance - 0.08).max(1.5);
+            }
+            if (pad.buttons & SCE_CTRL_DOWN) != 0 || (pad.buttons & SCE_CTRL_LTRIGGER) != 0 {
+                distance = (distance + 0.08).min(20.0);
+            }
+            if (pad.buttons & SCE_CTRL_TRIANGLE) != 0 {
+                yaw = 0.8;
+                pitch = 0.35;
+                distance = 4.5;
+            }
+            if stick_x.abs() <= 20 && (pad.buttons & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) == 0 {
+                yaw += 0.005;
+            }
         }
 
-        // Triangle: reset camera
-        if (pad.buttons & SCE_CTRL_TRIANGLE) != 0 {
-            yaw = 0.8;
-            pitch = 0.35;
-            distance = 4.5;
-        }
-
-        // Auto-spin slightly if idle
-        if stick_x.abs() <= 20 && (pad.buttons & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) == 0 {
-            yaw += 0.005;
-        }
-
-        // Calculate camera position in Z-up coordinate system
-        let dir = Vec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
-        let camera_pos = target + dir * distance;
-        let view = glam::camera::rh::view::look_at_mat4(camera_pos, target, Vec3::Z);
+        // Camera and frame.
+        let (view, camera_pos) = if let Some(state) = drive.as_ref() {
+            let (eye, at) = chase_view(&state.car, 8.0, 3.0);
+            (glam::camera::rh::view::look_at_mat4(eye, at, Vec3::Z), eye)
+        } else {
+            let dir_v = Vec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
+            let camera_pos = target + dir_v * distance;
+            (glam::camera::rh::view::look_at_mat4(camera_pos, target, Vec3::Z), camera_pos)
+        };
 
         let frame = FrameParams {
             view,
@@ -131,7 +176,6 @@ fn main() {
             },
             camera_position: camera_pos,
             light_dir: Vec3::new(-0.4, -0.3, -1.0).normalize(),
-            // NFSMW signature sepia atmosphere clear color
             clear_color: [0.15, 0.13, 0.10],
             fog: None,
             scattering: None,
@@ -140,18 +184,33 @@ fn main() {
             shadow_tuning: None,
         };
 
+        let instances: Vec<blackbox_gfx::Instance> = match drive.as_ref() {
+            Some(state) => {
+                let car_transform = state.transform();
+                let mut all = world_instances.clone();
+                for inst in &state.body {
+                    let mut i = inst.clone();
+                    i.transform = car_transform * i.transform;
+                    all.push(i);
+                }
+                all
+            }
+            None => garage_instances.clone(),
+        };
+
         let _ = backend.render(&frame, &instances);
 
         frame_count += 1;
         if frame_count % 300 == 0 {
+            let msg = match drive.as_ref() {
+                Some(state) => format!(
+                    "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1}) speed={:.1}\n",
+                    state.car.pos[0], state.car.pos[1], state.car.speed
+                ),
+                None => format!("[NFSMW-VITA] Frame {frame_count}: garage yaw={yaw:.2}\n"),
+            };
             unsafe {
-                sceClibPrintf(
-                    b"[NFSMW-VITA] Frame %llu: yaw=%.2f pitch=%.2f dist=%.2f\n\0".as_ptr(),
-                    frame_count,
-                    yaw as f64,
-                    pitch as f64,
-                    distance as f64,
-                );
+                sceClibPrintf(msg.as_ptr());
             }
         }
 
