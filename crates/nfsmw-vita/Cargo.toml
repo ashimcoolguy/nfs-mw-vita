@@ -1,0 +1,31 @@
+[package]
+name = "nfsmw-vita"
+description = "NFS: Most Wanted native PS Vita port using vitaGL and VitaSDK"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+blackbox-chunk = { path = "../../libs/blackbox-chunk" }
+blackbox-solid = { path = "../../libs/blackbox-solid" }
+blackbox-tpk = { path = "../../libs/blackbox-tpk" }
+blackbox-gfx = { path = "../../libs/blackbox-gfx" }
+blackbox-scene = { path = "../../libs/blackbox-scene" }
+blackbox-hash.workspace = true
+nfsmw-data = { path = "../nfsmw-data" }
+game-install.workspace = true
+ea-compress = { path = "../../libs/ea-compress" }
+glam.workspace = true
+bytemuck.workspace = true
+log.workspace = true
+anyhow.workspace = true
+
+[package.metadata.vita]
+title_id = "NFSM00001"
+title_name = "NFS Most Wanted"
+assets = "assets"
+
+[lints.rust]
+unsafe_code = "allow"

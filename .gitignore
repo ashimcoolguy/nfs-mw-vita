@@ -52,6 +52,11 @@
 !/crates/*/src/**/*.wgsl
 !/crates/*/tests/**/*.rs
 !/crates/nfsmw-data/examples/physics_profiles.rs
+# The Vita port's packaging assets: placeholder LiveArea art and its layout (no game textures).
+!/crates/nfsmw-vita/build.rs
+!/crates/nfsmw-vita/assets/sce_sys/*.png
+!/crates/nfsmw-vita/assets/sce_sys/livearea/contents/*.xml
+!/crates/nfsmw-vita/assets/sce_sys/livearea/contents/*.png
 # The dedicated server's sample config (docs/specs/multiplayer/server.md).
 !/crates/nfsmw-server/server.toml
 # The game binary's link settings (its main thread's stack).

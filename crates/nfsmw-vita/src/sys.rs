@@ -1,0 +1,239 @@
+//! Low-level VitaSDK and vitaGL FFI bindings for PS Vita.
+#![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code)]
+
+use core::ffi::c_void;
+
+// Vita runtime exported memory symbols
+#[unsafe(no_mangle)]
+pub static _newlib_heap_size_user: u32 = 192 * 1024 * 1024;
+#[unsafe(no_mangle)]
+pub static sceLibcHeapSize: u32 = 4 * 1024 * 1024;
+#[unsafe(no_mangle)]
+pub static sceUserMainThreadStackSize: u32 = 8 * 1024 * 1024;
+#[unsafe(no_mangle)]
+pub static sceUserMainThreadPriority: i32 = 0x60;
+
+// ScePower and kernel
+unsafe extern "C" {
+    pub fn scePowerSetArmClockFrequency(freq: i32) -> i32;
+    pub fn scePowerSetBusClockFrequency(freq: i32) -> i32;
+    pub fn scePowerSetGpuClockFrequency(freq: i32) -> i32;
+    pub fn scePowerSetGpuXbarClockFrequency(freq: i32) -> i32;
+    pub fn sceKernelPowerTick(tick_type: i32) -> i32;
+    pub fn sceClibPrintf(fmt: *const u8, ...) -> i32;
+    pub fn sceIoMkdir(dir: *const u8, mode: u32) -> i32;
+}
+
+// SceCtrl
+#[repr(C)]
+#[derive(Default, Copy, Clone, Debug)]
+pub struct SceCtrlData {
+    pub time_stamp: u64,
+    pub buttons: u32,
+    pub lx: u8,
+    pub ly: u8,
+    pub rx: u8,
+    pub ry: u8,
+    pub up: [u8; 4],
+    pub right: [u8; 4],
+    pub down: [u8; 4],
+    pub left: [u8; 4],
+    pub lt: [u8; 4],
+    pub rt: [u8; 4],
+    pub l1: [u8; 4],
+    pub r1: [u8; 4],
+    pub triangle: [u8; 4],
+    pub circle: [u8; 4],
+    pub cross: [u8; 4],
+    pub square: [u8; 4],
+    pub reserved: [u8; 4],
+}
+
+pub const SCE_CTRL_SELECT: u32 = 0x00000001;
+pub const SCE_CTRL_START: u32 = 0x00000008;
+pub const SCE_CTRL_UP: u32 = 0x00000010;
+pub const SCE_CTRL_RIGHT: u32 = 0x00000020;
+pub const SCE_CTRL_DOWN: u32 = 0x00000040;
+pub const SCE_CTRL_LEFT: u32 = 0x00000080;
+pub const SCE_CTRL_LTRIGGER: u32 = 0x00000100;
+pub const SCE_CTRL_RTRIGGER: u32 = 0x00000200;
+pub const SCE_CTRL_TRIANGLE: u32 = 0x00001000;
+pub const SCE_CTRL_CIRCLE: u32 = 0x00002000;
+pub const SCE_CTRL_CROSS: u32 = 0x00004000;
+pub const SCE_CTRL_SQUARE: u32 = 0x00008000;
+pub const SCE_CTRL_MODE_ANALOG: i32 = 1;
+
+unsafe extern "C" {
+    pub fn sceCtrlSetSamplingMode(mode: i32) -> i32;
+    pub fn sceCtrlPeekBufferPositive(port: i32, pad: *mut SceCtrlData, count: i32) -> i32;
+}
+
+// OpenGL ES 2.0 & vitaGL
+pub const GL_DEPTH_BUFFER_BIT: u32 = 0x00000100;
+pub const GL_COLOR_BUFFER_BIT: u32 = 0x00004000;
+pub const GL_TRIANGLES: u32 = 0x0004;
+pub const GL_FLOAT: u32 = 0x1406;
+pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+pub const GL_UNSIGNED_SHORT: u32 = 0x1403;
+pub const GL_DEPTH_TEST: u32 = 0x0B71;
+pub const GL_BLEND: u32 = 0x0BE2;
+pub const GL_CULL_FACE: u32 = 0x0B44;
+pub const GL_TEXTURE_2D: u32 = 0x0DE1;
+pub const GL_RGBA: u32 = 0x1908;
+pub const GL_SRC_ALPHA: u32 = 0x0302;
+pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+pub const GL_ONE: u32 = 1;
+pub const GL_ZERO: u32 = 0;
+pub const GL_ARRAY_BUFFER: u32 = 0x8892;
+pub const GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
+pub const GL_STATIC_DRAW: u32 = 0x88E4;
+pub const GL_DYNAMIC_DRAW: u32 = 0x88E8;
+pub const GL_VERTEX_SHADER: u32 = 0x8B31;
+pub const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+pub const GL_COMPILE_STATUS: u32 = 0x8B81;
+pub const GL_LINK_STATUS: u32 = 0x8B82;
+pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+pub const GL_LINEAR: i32 = 0x2601;
+pub const GL_NEAREST: i32 = 0x2600;
+pub const GL_LINEAR_MIPMAP_LINEAR: i32 = 0x2703;
+pub const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+pub const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+pub const GL_REPEAT: i32 = 0x2901;
+pub const GL_CLAMP_TO_EDGE: i32 = 0x812F;
+
+pub const GL_BACK: u32 = 0x0405;
+pub const GL_ONE_MINUS_SRC_COLOR: u32 = 0x0301;
+pub const GL_LEQUAL: u32 = 0x0203;
+pub const GL_GREATER: u32 = 0x0204;
+pub const GL_ALPHA_TEST: u32 = 0x0BC0;
+pub const GL_FOG: u32 = 0x0B60;
+pub const GL_FOG_MODE: u32 = 0x0B65;
+pub const GL_FOG_START: u32 = 0x0B63;
+pub const GL_FOG_END: u32 = 0x0B64;
+pub const GL_FOG_COLOR: u32 = 0x0B66;
+pub const GL_LIGHTING: u32 = 0x0B50;
+pub const GL_COLOR_MATERIAL: u32 = 0x0B57;
+pub const GL_FRONT_AND_BACK: u32 = 0x0408;
+pub const GL_AMBIENT_AND_DIFFUSE: u32 = 0x1602;
+pub const GL_SHININESS: u32 = 0x1601;
+pub const GL_EMISSION: u32 = 0x1600;
+pub const GL_LIGHT_MODEL_AMBIENT: u32 = 0x0B53;
+pub const GL_LIGHT0: u32 = 0x4000;
+pub const GL_POSITION: u32 = 0x1203;
+pub const GL_DIFFUSE: u32 = 0x1201;
+pub const GL_AMBIENT: u32 = 0x1200;
+pub const GL_SPECULAR: u32 = 0x1202;
+pub const GL_MODELVIEW: u32 = 0x1700;
+pub const GL_PROJECTION: u32 = 0x1701;
+pub const GL_VERTEX_ARRAY: u32 = 0x8074;
+pub const GL_NORMAL_ARRAY: u32 = 0x8075;
+pub const GL_COLOR_ARRAY: u32 = 0x8076;
+pub const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078;
+
+// S3TC DXT formats
+pub const GL_COMPRESSED_RGB_S3TC_DXT1_EXT: u32 = 0x83F0;
+pub const GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: u32 = 0x83F2;
+pub const GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: u32 = 0x83F3;
+
+unsafe extern "C" {
+    pub fn vglInit(mem_size: u32) -> i32;
+    pub fn vglInitExtended(display_num: u32, width: u32, height: u32, ram_size: u32, msaa: u32) -> i32;
+    pub fn vglSwapBuffers(wait_vblank: u8);
+    pub fn vglEnd();
+
+    pub fn glColorMaterial(face: u32, mode: u32);
+    pub fn glMaterialfv(face: u32, pname: u32, params: *const f32);
+    pub fn glMaterialf(face: u32, pname: u32, param: f32);
+    pub fn glLightModelfv(pname: u32, params: *const f32);
+    pub fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
+    pub fn glClear(mask: u32);
+    pub fn glViewport(x: i32, y: i32, width: i32, height: i32);
+    pub fn glEnable(cap: u32);
+    pub fn glDisable(cap: u32);
+    pub fn glDepthFunc(func: u32);
+    pub fn glDepthMask(flag: u8);
+    pub fn glCullFace(mode: u32);
+    pub fn glBlendFunc(sfactor: u32, dfactor: u32);
+
+    pub fn glGenBuffers(n: i32, buffers: *mut u32);
+    pub fn glBindBuffer(target: u32, buffer: u32);
+    pub fn glBufferData(target: u32, size: isize, data: *const c_void, usage: u32);
+    pub fn glDeleteBuffers(n: i32, buffers: *const u32);
+
+    pub fn glGenTextures(n: i32, textures: *mut u32);
+    pub fn glBindTexture(target: u32, texture: u32);
+    pub fn glTexParameteri(target: u32, pname: u32, param: i32);
+    pub fn glTexImage2D(
+        target: u32,
+        level: i32,
+        internalformat: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        type_: u32,
+        pixels: *const c_void,
+    );
+    pub fn glCompressedTexImage2D(
+        target: u32,
+        level: i32,
+        internalformat: u32,
+        width: i32,
+        height: i32,
+        border: i32,
+        imageSize: i32,
+        data: *const c_void,
+    );
+    pub fn glDeleteTextures(n: i32, textures: *const u32);
+
+    pub fn glCreateShader(type_: u32) -> u32;
+    pub fn glShaderSource(shader: u32, count: i32, string: *const *const u8, length: *const i32);
+    pub fn glCompileShader(shader: u32);
+    pub fn glGetShaderiv(shader: u32, pname: u32, params: *mut i32);
+    pub fn glGetShaderInfoLog(shader: u32, bufSize: i32, length: *mut i32, infoLog: *mut u8);
+    pub fn glDeleteShader(shader: u32);
+
+    pub fn glCreateProgram() -> u32;
+    pub fn glAttachShader(program: u32, shader: u32);
+    pub fn glBindAttribLocation(program: u32, index: u32, name: *const u8);
+    pub fn glLinkProgram(program: u32);
+    pub fn glGetProgramiv(program: u32, pname: u32, params: *mut i32);
+    pub fn glGetProgramInfoLog(program: u32, bufSize: i32, length: *mut i32, infoLog: *mut u8);
+    pub fn glUseProgram(program: u32);
+    pub fn glDeleteProgram(program: u32);
+
+    pub fn glGetUniformLocation(program: u32, name: *const u8) -> i32;
+    pub fn glUniform1i(location: i32, v0: i32);
+    pub fn glUniform1f(location: i32, v0: f32);
+    pub fn glUniform3f(location: i32, v0: f32, v1: f32, v2: f32);
+    pub fn glUniform4f(location: i32, v0: f32, v1: f32, v2: f32, v3: f32);
+    pub fn glUniformMatrix4fv(location: i32, count: i32, transpose: u8, value: *const f32);
+
+    pub fn glEnableVertexAttribArray(index: u32);
+    pub fn glDisableVertexAttribArray(index: u32);
+    pub fn glVertexAttribPointer(
+        index: u32,
+        size: i32,
+        type_: u32,
+        normalized: u8,
+        stride: i32,
+        pointer: *const c_void,
+    );
+
+    pub fn glDrawElements(mode: u32, count: i32, type_: u32, indices: *const c_void);
+
+    pub fn glMatrixMode(mode: u32);
+    pub fn glLoadMatrixf(m: *const f32);
+    pub fn glEnableClientState(array: u32);
+    pub fn glDisableClientState(array: u32);
+    pub fn glVertexPointer(size: i32, type_: u32, stride: i32, pointer: *const c_void);
+    pub fn glNormalPointer(type_: u32, stride: i32, pointer: *const c_void);
+    pub fn glColorPointer(size: i32, type_: u32, stride: i32, pointer: *const c_void);
+    pub fn glTexCoordPointer(size: i32, type_: u32, stride: i32, pointer: *const c_void);
+    pub fn glAlphaFunc(func: u32, ref_: f32);
+    pub fn glLightfv(light: u32, pname: u32, params: *const f32);
+    pub fn glFogf(pname: u32, param: f32);
+    pub fn glFogi(pname: u32, param: i32);
+    pub fn glFogfv(pname: u32, params: *const f32);
+}
