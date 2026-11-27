@@ -4478,6 +4478,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "nfsmw-vita"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blackbox-chunk",
+ "blackbox-gfx",
+ "blackbox-hash",
+ "blackbox-scene",
+ "blackbox-solid",
+ "blackbox-tpk",
+ "bytemuck",
+ "ea-compress",
+ "game-install",
+ "glam 0.34.1",
+ "log",
+ "nfsmw-data",
+]
+
+[[package]]
 name = "nihav_codec_support"
 version = "0.1.0"
 source = "git+https://github.com/ruffle-rs/nihav-vp6?rev=12d0bdf10a85641dc2de3d6900c747894431ed77#12d0bdf10a85641dc2de3d6900c747894431ed77"

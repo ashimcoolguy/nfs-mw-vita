@@ -281,9 +281,8 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
-# Thin LTO and one codegen unit: inlining across the workspace crates (renderer, readers, physics) matters for the
-# per-frame cost. Unwinding stays on: the world loading thread reports a panic instead of taking the game down.
-lto = "thin"
+# VitaSDK linker requires lto = false to avoid segment overlap errors in vita-elf-create
+lto = false
 codegen-units = 1
 
 [profile.profiling]
