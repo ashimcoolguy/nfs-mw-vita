@@ -10,6 +10,9 @@ use game_install::GameDir;
 use glam::{Mat4, Vec3};
 use nfsmw_data::car::{self, CarModel, LoadOptions, Placement};
 
+/// LOD A, stock assembly (the garage view).
+const LOAD_OPTIONS: LoadOptions = LoadOptions { lod: 'A', all_parts: false, preset: None };
+
 pub struct LoadedModel {
     pub name: String,
     pub instances: Vec<Instance>,
@@ -109,9 +112,12 @@ pub fn load_car(
     dir: &GameDir,
     car_name: &str,
 ) -> anyhow::Result<LoadedModel> {
-    // Full assembly pipeline: stock slots, wheels from the ecar record, paint and the preset's vinyl.
-    let options = LoadOptions { lod: 'A', all_parts: false, preset: Some("CE_GTRSTREET".to_string()) };
-    let model = car::load(dir, car_name, &options)?;
+    // Full assembly pipeline: stock slots, wheels from the ecar record, brakes at their markers,
+    // paint and the M3 GTR's blue striped vinyl.
+    let mut selection = nfsmw_data::car::customization::Selection::default();
+    selection.parts[nfsmw_data::car::customization::Category::Vinyl as usize] = Some(0x529ceb4a); // BMW 24
+    selection.vinyl_colors = [Some([0, 60, 180]), Some([255, 255, 255]), None];
+    let model = car::load_customized(dir, car_name, &LOAD_OPTIONS, &selection)?;
     println!(
         "[NFSMW-VITA] Assembled {}: {} placements, {} textures, paint {}, floor {}",
         model.name,
@@ -131,7 +137,17 @@ pub fn load_car(
             continue;
         }
         let Some(solid) = model.solids.get(&placement.solid) else { continue };
-        let lookup = |hash: u32| textures.get(&hash).copied();
+        // Texture lookup through the car's swap table (placeholders -> replacements, mirrored
+        // caliper on left brakes), like scenes/car's `Lookup`.
+        let swaps = &model.swaps;
+        let left_brake = placement.left_brake;
+        let lookup = |hash: u32| {
+            if swaps.hidden.contains(&hash) {
+                return None;
+            }
+            let swapped = swaps.resolve_for(hash, left_brake);
+            textures.get(&swapped).or_else(|| textures.get(&hash)).copied()
+        };
         let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) else {
             continue;
         };
