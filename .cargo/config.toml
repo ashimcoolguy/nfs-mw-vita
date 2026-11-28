@@ -57,3 +57,4 @@ rustflags = ["-Zshare-generics=y"]
 [target.armv7-sony-vita-newlibeabihf]
 linker = "arm-vita-eabi-gcc"
 
+

@@ -4487,6 +4487,7 @@ dependencies = [
  "blackbox-gfx",
  "blackbox-hash",
  "blackbox-scene",
+ "blackbox-scenery",
  "blackbox-solid",
  "blackbox-tpk",
  "blackbox-vehicle",
