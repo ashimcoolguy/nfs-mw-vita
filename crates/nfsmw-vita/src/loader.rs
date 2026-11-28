@@ -3,15 +3,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use blackbox_gfx::{
-    BlendMode, Instance, InstanceKey, RenderBackend, Shading, TextureHandle,
-};
+use blackbox_gfx::{BlendMode, Instance, InstanceKey, RenderBackend, Shading, TextureHandle};
 use game_install::GameDir;
 use glam::{Mat4, Vec3};
 use nfsmw_data::car::{self, CarModel, LoadOptions, Placement};
 
-/// LOD A, stock assembly (the garage view).
-const LOAD_OPTIONS: LoadOptions = LoadOptions { lod: 'A', all_parts: false, preset: None };
+/// LOD A, the career-start hero M3 GTR preset (silver body, dark-blue stripes).
+/// The preset's parts live in the E46 file, so loads must name `BMWM3GTRE46`.
+const HERO_PRESET: &str = "M3GTRCAREERSTART";
+
+fn hero_load_options() -> LoadOptions {
+    LoadOptions { lod: 'A', all_parts: false, preset: Some(HERO_PRESET.to_string()) }
+}
 
 pub struct LoadedModel {
     pub name: String,
@@ -109,17 +112,10 @@ pub fn create_test_cube(backend: &mut dyn RenderBackend) -> (blackbox_gfx::MeshH
     (mesh, instance)
 }
 
-pub fn load_car(
-    backend: &mut dyn RenderBackend,
-    dir: &GameDir,
-    car_name: &str,
-) -> anyhow::Result<LoadedModel> {
+pub fn load_car(backend: &mut dyn RenderBackend, dir: &GameDir, car_name: &str) -> anyhow::Result<LoadedModel> {
     // Full assembly pipeline: stock slots, wheels from the ecar record, brakes at their markers,
-    // paint and the M3 GTR's blue striped vinyl.
-    let mut selection = nfsmw_data::car::customization::Selection::default();
-    selection.parts[nfsmw_data::car::customization::Category::Vinyl as usize] = Some(0x529ceb4a); // BMW 24
-    selection.vinyl_colors = [Some([0, 60, 180]), Some([255, 255, 255]), None];
-    let mut model = car::load_customized(dir, car_name, &LOAD_OPTIONS, &selection)?;
+    // paint and the career-start hero livery (silver body, dark-blue stripes).
+    let mut model = car::load(dir, car_name, &hero_load_options())?;
     // Headlights on (the front-end garage look): pick the lit-lamp variants out of the loaded
     // textures and mark them, so the lookup can draw their housings full-bright.
     let textures = std::mem::take(&mut model.textures);

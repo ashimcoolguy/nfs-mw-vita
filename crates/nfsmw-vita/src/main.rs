@@ -57,7 +57,7 @@ fn main() {
     };
     println!("[NFSMW-VITA] Found game data");
 
-    let model = match loader::load_car(&mut backend, &dir, "BMWM3GTR") {
+    let model = match loader::load_car(&mut backend, &dir, "BMWM3GTRE46") {
         Ok(model) => {
             println!("[NFSMW-VITA] Loaded car {} with {} instances", model.name, model.instances.len());
             model
@@ -126,10 +126,7 @@ fn main() {
                     // X0 (section number 2400) carries the tiles' external meshes; the
                     // Y0 texture pool is read selectively in `load_track`, straight from
                     // the stream (parsing it whole overflows the heap).
-                    let mut tiles: Vec<usize> = index
-                        .shared()
-                        .filter(|&t| index.sections[t].number == 2400)
-                        .collect();
+                    let mut tiles: Vec<usize> = index.shared().filter(|&t| index.sections[t].number == 2400).collect();
                     if let Some(y0) = index.shared().find(|&t| index.sections[t].number == 2500) {
                         tiles.push(y0);
                     }
@@ -156,11 +153,14 @@ fn main() {
                                 }
                                 // Placed props (parked cars among them) have no collision-pack
                                 // geometry: their spawner-linked instances carry an OBB each.
+                                let visibility = &blackbox_scenery::layout::MOST_WANTED.visibility;
                                 for scenery in &data.scenery {
                                     for (i, inst) in scenery.instances.iter().enumerate() {
                                         let Some(info) = scenery.info_of(inst) else { continue };
-                                        if !scenery.override_hooks.iter().any(|h| h.instance_index as usize == i)
-                                        {
+                                        if !inst.visible_in(visibility.player_view, visibility) {
+                                            continue;
+                                        }
+                                        if !scenery.override_hooks.iter().any(|h| h.instance_index as usize == i) {
                                             continue;
                                         }
                                         let m = inst.matrix_columns();
@@ -194,10 +194,7 @@ fn main() {
                     // The real vehicle physics: the M3 GTR's own pvehicle record. The physics
                     // data also carries the road-surface grip table.
                     let phys_data = nfsmw_data::car::physics::PhysicsData::load(&dir).ok();
-                    sim_ground.surfaces = phys_data
-                        .as_ref()
-                        .map(|d| d.surfaces.clone())
-                        .unwrap_or_default();
+                    sim_ground.surfaces = phys_data.as_ref().map(|d| d.surfaces.clone()).unwrap_or_default();
                     let phys = phys_data.as_ref().and_then(|d| d.car("BMWM3GTR").ok());
                     // The spawn in physics space: bConvertToBond maps the render centre
                     // (x, y, z) to physics (-y, z, x).
@@ -205,15 +202,7 @@ fn main() {
                     let mut state = match phys {
                         Some(phys) => {
                             println!("[NFSMW-VITA] physics: {} kg, spawn {:?}", phys.spec.mass, spawn);
-                            DriveState::new(
-                                &model,
-                                phys.spec,
-                                phys.walls,
-                                spawn,
-                                0.0,
-                                &sim_ground,
-                                ground_z,
-                            )
+                            DriveState::new(&model, phys.spec, phys.walls, spawn, 0.0, &sim_ground, ground_z)
                         }
                         None => {
                             println!("[NFSMW-VITA] physics unavailable, example car");
@@ -223,15 +212,7 @@ fn main() {
                                 elasticity: Vec3::ZERO,
                                 moment_scale: Vec3::ONE,
                             };
-                            DriveState::new(
-                                &model,
-                                example,
-                                example_walls,
-                                spawn,
-                                0.0,
-                                &sim_ground,
-                                ground_z,
-                            )
+                            DriveState::new(&model, example, example_walls, spawn, 0.0, &sim_ground, ground_z)
                         }
                     };
                     let _ = &state;
@@ -336,7 +317,9 @@ fn main() {
             let msg = match drive.as_ref() {
                 Some(state) => format!(
                     "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1}\n",
-                    state.car.position().x, state.car.position().y, state.car.position().z,
+                    state.car.position().x,
+                    state.car.position().y,
+                    state.car.position().z,
                     state.car.forward_speed()
                 ),
                 None => format!("[NFSMW-VITA] Frame {frame_count}: garage yaw={yaw:.2}\n"),
