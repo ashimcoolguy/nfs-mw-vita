@@ -74,6 +74,7 @@ fn main() {
     // The world around the spawn tile.
     let mut world_instances: Vec<blackbox_gfx::Instance> = Vec::new();
     let mut drive: Option<DriveState> = None;
+    let mut drive_ground: Option<drive::Ground> = None;
 
     let mut pad = SceCtrlData::default();
     let mut frame_count: u64 = 0;
@@ -104,14 +105,45 @@ fn main() {
             match index {
                 Ok(index) => {
                     let mut materials = std::collections::HashMap::new();
-                    let tiles: Vec<usize> = index.tiles().take(3).collect();
+                    let centre = index.centre();
+                    // The spatial sections nearest the spawn point, plus the one shared
+                    // section that resolves their external meshes (X0 holds the track's
+                    // common solids; loading every shared section overflows the heap).
+                    let nearest: Vec<usize> = {
+                        let mut v: Vec<usize> = index.tiles().collect();
+                        v.sort_by(|&a, &b| {
+                            let ca = index.sections[a].center;
+                            let cb = index.sections[b].center;
+                            let da = (ca[0] - centre[0]).powi(2) + (ca[1] - centre[1]).powi(2);
+                            let db = (cb[0] - centre[0]).powi(2) + (cb[1] - centre[1]).powi(2);
+                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        v.truncate(4);
+                        v
+                    };
+                    // X0 (section number 2400) carries the tiles' external meshes; the
+                    // Y0 texture pool is read selectively in `load_track`, straight from
+                    // the stream (parsing it whole overflows the heap).
+                    let mut tiles: Vec<usize> = index
+                        .shared()
+                        .filter(|&t| index.sections[t].number == 2400)
+                        .collect();
+                    if let Some(y0) = index.shared().find(|&t| index.sections[t].number == 2500) {
+                        tiles.push(y0);
+                    }
+                    tiles.extend(&nearest);
                     let meshes = drive::load_track(&mut backend, &dir, &index, &tiles, &mut materials);
                     println!("[NFSMW-VITA] World: {} instances from {} tiles", meshes.len(), tiles.len());
-                    let centre = index.centre();
-                    let mut state = DriveState::new(&model, [centre[0], centre[1]], [0.0, 1.0]);
+                    // Road height: the z band of the nearest tile's road solids.
+                    let ground_z = drive::road_height(&dir, &index, &nearest).unwrap_or(145.0);
+                    println!("[NFSMW-VITA] Road height at spawn: {ground_z:.1}");
+                    let ground = drive::Ground::build(&dir, &index, &tiles);
+                    let mut state = DriveState::new(&model, [centre[0], centre[1]], [0.0, 1.0], ground_z);
+                    drive_ground = Some(ground);
                     world_instances = meshes;
-                    // Drive mode renders the car body through the sim transform.
-                    state.body = model.instances.clone();
+                    for inst in world_instances.iter_mut() {
+                        inst.emission = 1.0;
+                    }
                     drive = Some(state);
                 }
                 Err(e) => println!("[NFSMW-VITA] World index failed: {e:#}"),
@@ -124,14 +156,18 @@ fn main() {
         }
 
         if let Some(state) = drive.as_mut() {
-            // Left stick: steer (x) and throttle/brake (y); X gas, square brake, R handbrake.
+            // Left stick x: steer. The sim's positive steer turns left, the stick's
+            // positive x is right, so flip the sign.
             let mut input = nfsmw_sim::InputState::default();
-            input.steer = (stick_x as f32 / 128.0).clamp(-1.0, 1.0);
+            input.steer = (stick_x as f32 / -128.0).clamp(-1.0, 1.0);
             input.throttle = if (pad.buttons & SCE_CTRL_CROSS) != 0 { 1.0 } else { 0.0 };
             input.brake = if (pad.buttons & SCE_CTRL_SQUARE) != 0 { 1.0 } else { 0.0 };
             input.handbrake = if (pad.buttons & SCE_CTRL_RTRIGGER) != 0 { 1.0 } else { 0.0 };
             for _ in 0..2 {
-                state.step(&input);
+                match drive_ground.as_ref() {
+                    Some(ground) => state.step(&input, ground),
+                    None => state.step(&input, &drive::Ground::empty()),
+                }
             }
         } else {
             // Garage camera: stick orbits, D-Pad / triggers zoom, triangle resets.
@@ -159,7 +195,7 @@ fn main() {
 
         // Camera and frame.
         let (view, camera_pos) = if let Some(state) = drive.as_ref() {
-            let (eye, at) = chase_view(&state.car, 8.0, 3.0);
+            let (eye, at) = chase_view(&state.car, state.ground_z, 8.0, 3.0);
             (glam::camera::rh::view::look_at_mat4(eye, at, Vec3::Z), eye)
         } else {
             let dir_v = Vec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());

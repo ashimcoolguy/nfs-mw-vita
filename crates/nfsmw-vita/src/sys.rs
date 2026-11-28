@@ -229,6 +229,7 @@ unsafe extern "C" {
     pub fn glDisableClientState(array: u32);
     pub fn glVertexPointer(size: i32, type_: u32, stride: i32, pointer: *const c_void);
     pub fn glNormalPointer(type_: u32, stride: i32, pointer: *const c_void);
+    pub fn glColor4f(red: f32, green: f32, blue: f32, alpha: f32);
     pub fn glColorPointer(size: i32, type_: u32, stride: i32, pointer: *const c_void);
     pub fn glTexCoordPointer(size: i32, type_: u32, stride: i32, pointer: *const c_void);
     pub fn glAlphaFunc(func: u32, ref_: f32);

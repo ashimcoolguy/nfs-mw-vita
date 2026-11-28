@@ -378,8 +378,15 @@ impl RenderBackend for VitaGlBackend {
                 sys::glEnableClientState(sys::GL_VERTEX_ARRAY);
                 sys::glVertexPointer(3, sys::GL_FLOAT, stride, 0 as *const _);
 
-                sys::glEnableClientState(sys::GL_COLOR_ARRAY);
-                sys::glColorPointer(4, sys::GL_UNSIGNED_BYTE, stride, 24 as *const _);
+                // The world's baked texture shading draws full-bright (emission 1) without the
+                // vertices' occlusion bytes; the car keeps its baked shading.
+                sys::glColor4f(1.0, 1.0, 1.0, 1.0);
+                if instance.emission >= 1.0 {
+                    sys::glDisableClientState(sys::GL_COLOR_ARRAY);
+                } else {
+                    sys::glEnableClientState(sys::GL_COLOR_ARRAY);
+                    sys::glColorPointer(4, sys::GL_UNSIGNED_BYTE, stride, 24 as *const _);
+                }
 
                 sys::glEnableClientState(sys::GL_TEXTURE_COORD_ARRAY);
                 sys::glTexCoordPointer(2, sys::GL_FLOAT, stride, 28 as *const _);
