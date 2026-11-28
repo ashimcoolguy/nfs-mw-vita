@@ -78,6 +78,8 @@ fn main() {
 
     let mut pad = SceCtrlData::default();
     let mut frame_count: u64 = 0;
+    let mut last_us: u64 = unsafe { sceKernelGetSystemTimeWide() };
+    let mut frame_seconds: f32 = 1.0 / 60.0;
 
     // Garage camera orbit parameters (Z-up: XY ground plane in car space, rendered as world z-up).
     let mut yaw: f32 = 0.8;
@@ -137,23 +139,61 @@ fn main() {
                     // Road height: the z band of the nearest tile's road solids.
                     let ground_z = drive::road_height(&dir, &index, &nearest).unwrap_or(145.0);
                     println!("[NFSMW-VITA] Road height at spawn: {ground_z:.1}");
-                    let ground = drive::Ground::build(&dir, &index, &tiles);
-                    let sim_ground = drive::SimGround { field: drive::Ground::build(&dir, &index, &tiles) };
-                    // The real vehicle physics: the M3 GTR's own pvehicle record.
-                    let phys = nfsmw_data::car::physics::PhysicsData::load(&dir)
-                        .and_then(|data| data.car("BMWM3GTR"))
-                        .map(|p| p.spec);
-                    let mut state = match phys {
-                        Ok(spec) => {
-                            println!("[NFSMW-VITA] physics: {} kg", spec.mass);
-                            DriveState::new(&model, spec, [centre[0], centre[1]], 0.0, &sim_ground, ground_z)
+                    // The game's own collision packs: the ground, walls and barriers the
+                    // physics drives on, plus the surfaces' grip from attributes.bin.
+                    let mut sim_ground = {
+                        let grid = index.collision_grid.clone();
+                        let mut g = drive::SimGround {
+                            collision: blackbox_collision::CollisionWorld::new(grid),
+                            surfaces: nfsmw_data::car::physics::SurfaceTable::default(),
+                        };
+                        let mut file = std::fs::File::open(dir.root().join(&index.stream_file)).unwrap();
+                        for &t in &nearest {
+                            if let Ok(data) = nfsmw_data::world::load_section(&mut file, t, &index.sections[t]) {
+                                for pack in data.collision {
+                                    g.collision.insert(pack);
+                                }
+                            }
                         }
-                        Err(e) => {
-                            println!("[NFSMW-VITA] physics failed: {e:#}, example car");
+                        g
+                    };
+                    // The real vehicle physics: the M3 GTR's own pvehicle record. The physics
+                    // data also carries the road-surface grip table.
+                    let phys_data = nfsmw_data::car::physics::PhysicsData::load(&dir).ok();
+                    sim_ground.surfaces = phys_data
+                        .as_ref()
+                        .map(|d| d.surfaces.clone())
+                        .unwrap_or_default();
+                    let phys = phys_data.as_ref().and_then(|d| d.car("BMWM3GTR").ok());
+                    // The spawn in physics space: bConvertToBond maps the render centre
+                    // (x, y, z) to physics (-y, z, x).
+                    let spawn = [-centre[1], ground_z, centre[0]];
+                    let mut state = match phys {
+                        Some(phys) => {
+                            println!("[NFSMW-VITA] physics: {} kg, spawn {:?}", phys.spec.mass, spawn);
                             DriveState::new(
                                 &model,
-                                blackbox_vehicle::VehicleSpec::example(),
-                                [centre[0], centre[1]],
+                                phys.spec,
+                                phys.walls,
+                                spawn,
+                                0.0,
+                                &sim_ground,
+                                ground_z,
+                            )
+                        }
+                        None => {
+                            println!("[NFSMW-VITA] physics unavailable, example car");
+                            let example = blackbox_vehicle::VehicleSpec::example();
+                            let example_walls = nfsmw_data::car::physics::WallSpec {
+                                friction: [0.8, 0.6],
+                                elasticity: Vec3::ZERO,
+                                moment_scale: Vec3::ONE,
+                            };
+                            DriveState::new(
+                                &model,
+                                example,
+                                example_walls,
+                                spawn,
                                 0.0,
                                 &sim_ground,
                                 ground_z,
@@ -178,16 +218,15 @@ fn main() {
         }
 
         if let Some(state) = drive.as_mut() {
-            // Left stick x: steer. The physics' positive steering is left; the stick's
-            // positive x is right, so flip the sign.
+            // Left stick x: steer. The physics' positive steering is right, like the stick's.
             let mut input = nfsmw_sim::InputState::default();
-            input.steer = (stick_x as f32 / -128.0).clamp(-1.0, 1.0);
+            input.steer = (stick_x as f32 / 128.0).clamp(-1.0, 1.0);
             input.throttle = if (pad.buttons & SCE_CTRL_CROSS) != 0 { 1.0 } else { 0.0 };
             input.brake = if (pad.buttons & SCE_CTRL_SQUARE) != 0 { 1.0 } else { 0.0 };
             input.handbrake = if (pad.buttons & SCE_CTRL_RTRIGGER) != 0 { 1.0 } else { 0.0 };
             match drive_ground.as_ref() {
-                Some(ground) => state.step(&input, ground),
-                None => state.step(&input, &drive::SimGround { field: drive::Ground::empty() }),
+                Some(ground) => state.step(&input, ground, frame_seconds),
+                None => state.step(&input, &drive::SimGround::empty(), frame_seconds),
             }
         } else {
             // Garage camera: stick orbits, D-Pad / triggers zoom, triangle resets.
@@ -242,19 +281,21 @@ fn main() {
 
         let instances: Vec<blackbox_gfx::Instance> = match drive.as_ref() {
             Some(state) => {
-                let car_transform = state.transform();
                 let mut all = world_instances.clone();
-                for inst in &state.body {
-                    let mut i = inst.clone();
-                    i.transform = car_transform * i.transform;
-                    all.push(i);
-                }
+                all.extend(state.posed());
                 all
             }
             None => garage_instances.clone(),
         };
 
         let _ = backend.render(&frame, &instances);
+
+        // The next frame's physics budget: the real frame time, clamped so a hitch does not
+        // simulate a whole second at once.
+        let now_us = unsafe { sceKernelGetSystemTimeWide() };
+        let dt_us = now_us.saturating_sub(last_us);
+        last_us = now_us;
+        frame_seconds = (dt_us as f32 / 1.0e6).clamp(1.0 / 240.0, 1.0 / 15.0);
 
         frame_count += 1;
         if frame_count % 300 == 0 {

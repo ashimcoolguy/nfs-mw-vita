@@ -16,6 +16,8 @@ const LOAD_OPTIONS: LoadOptions = LoadOptions { lod: 'A', all_parts: false, pres
 pub struct LoadedModel {
     pub name: String,
     pub instances: Vec<Instance>,
+    /// The wheel corner each instance belongs to (0 front left .. 3 rear left), `None` for the body.
+    pub corners: Vec<Option<usize>>,
 }
 
 /// The install's root as a `GameDir` (case-insensitive VFS over `ux0:data/nfsmw`).
@@ -117,7 +119,12 @@ pub fn load_car(
     let mut selection = nfsmw_data::car::customization::Selection::default();
     selection.parts[nfsmw_data::car::customization::Category::Vinyl as usize] = Some(0x529ceb4a); // BMW 24
     selection.vinyl_colors = [Some([0, 60, 180]), Some([255, 255, 255]), None];
-    let model = car::load_customized(dir, car_name, &LOAD_OPTIONS, &selection)?;
+    let mut model = car::load_customized(dir, car_name, &LOAD_OPTIONS, &selection)?;
+    // Headlights on (the front-end garage look): pick the lit-lamp variants out of the loaded
+    // textures and mark them, so the lookup can draw their housings full-bright.
+    let textures = std::mem::take(&mut model.textures);
+    model.swaps = std::mem::take(&mut model.swaps).with_lamp_state(true, false, &textures);
+    model.textures = textures;
     println!(
         "[NFSMW-VITA] Assembled {}: {} placements, {} textures, paint {}, floor {}",
         model.name,
@@ -129,6 +136,7 @@ pub fn load_car(
 
     let textures = upload_textures(backend, &model);
     let mut instances = Vec::new();
+    let mut corners = Vec::new();
     // Car space puts the wheels' contact patch below the origin: lift it so the tyres rest on z = 0.
     let lift = Mat4::from_translation(Vec3::Z * model.floor_height);
     for placement in &model.placements {
@@ -138,16 +146,11 @@ pub fn load_car(
         }
         let Some(solid) = model.solids.get(&placement.solid) else { continue };
         // Texture lookup through the car's swap table (placeholders -> replacements, mirrored
-        // caliper on left brakes), like scenes/car's `Lookup`.
+        // caliper on left brakes), like scenes/car's `Lookup`. A lit lamp's housing draws
+        // full-bright (the game's Emissive glossy) via the Prelit shading.
         let swaps = &model.swaps;
         let left_brake = placement.left_brake;
-        let lookup = |hash: u32| {
-            if swaps.hidden.contains(&hash) {
-                return None;
-            }
-            let swapped = swaps.resolve_for(hash, left_brake);
-            textures.get(&swapped).or_else(|| textures.get(&hash)).copied()
-        };
+        let lookup = CarLookup { swaps, textures: &textures, left_brake };
         let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) else {
             continue;
         };
@@ -164,10 +167,11 @@ pub fn load_car(
             owner_key: InstanceKey::TRANSIENT,
             flip_winding,
         });
+        corners.push(placement.corner);
     }
     println!("[NFSMW-VITA] Uploaded {} placements as meshes", instances.len());
 
-    Ok(LoadedModel { name: model.name, instances })
+    Ok(LoadedModel { name: model.name, instances, corners })
 }
 
 /// Upload every texture the assembled model uses, by name hash.
@@ -179,4 +183,26 @@ fn upload_textures(backend: &mut dyn RenderBackend, model: &CarModel) -> HashMap
         }
     }
     out
+}
+
+/// The car's materials: textures through the swap table, lit lamps drawn full-bright.
+struct CarLookup<'a> {
+    swaps: &'a nfsmw_data::car::TextureSwaps,
+    textures: &'a HashMap<u32, (TextureHandle, BlendMode)>,
+    left_brake: bool,
+}
+
+impl blackbox_scene::MaterialLookup for CarLookup<'_> {
+    fn material(&self, texture_hash: u32) -> Option<(TextureHandle, BlendMode)> {
+        if self.swaps.hidden.contains(&texture_hash) {
+            return None;
+        }
+        let swapped = self.swaps.resolve_for(texture_hash, self.left_brake);
+        self.textures.get(&swapped).or_else(|| self.textures.get(&texture_hash)).copied()
+    }
+
+    fn texture_shading(&self, texture_hash: u32, _light_material: Option<u32>) -> Option<Shading> {
+        // A lit lamp's housing draws unlit (the game's Emissive glossy material).
+        self.swaps.lamp_is_on(texture_hash).then_some(Shading::Prelit)
+    }
 }
