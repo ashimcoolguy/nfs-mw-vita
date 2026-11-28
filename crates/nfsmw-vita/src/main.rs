@@ -74,7 +74,7 @@ fn main() {
     // The world around the spawn tile.
     let mut world_instances: Vec<blackbox_gfx::Instance> = Vec::new();
     let mut drive: Option<DriveState> = None;
-    let mut drive_ground: Option<drive::Ground> = None;
+    let mut drive_ground: Option<drive::SimGround> = None;
 
     let mut pad = SceCtrlData::default();
     let mut frame_count: u64 = 0;
@@ -138,8 +138,30 @@ fn main() {
                     let ground_z = drive::road_height(&dir, &index, &nearest).unwrap_or(145.0);
                     println!("[NFSMW-VITA] Road height at spawn: {ground_z:.1}");
                     let ground = drive::Ground::build(&dir, &index, &tiles);
-                    let mut state = DriveState::new(&model, [centre[0], centre[1]], [0.0, 1.0], ground_z);
-                    drive_ground = Some(ground);
+                    let sim_ground = drive::SimGround { field: drive::Ground::build(&dir, &index, &tiles) };
+                    // The real vehicle physics: the M3 GTR's own pvehicle record.
+                    let phys = nfsmw_data::car::physics::PhysicsData::load(&dir)
+                        .and_then(|data| data.car("BMWM3GTR"))
+                        .map(|p| p.spec);
+                    let mut state = match phys {
+                        Ok(spec) => {
+                            println!("[NFSMW-VITA] physics: {} kg", spec.mass);
+                            DriveState::new(&model, spec, [centre[0], centre[1]], 0.0, &sim_ground, ground_z)
+                        }
+                        Err(e) => {
+                            println!("[NFSMW-VITA] physics failed: {e:#}, example car");
+                            DriveState::new(
+                                &model,
+                                blackbox_vehicle::VehicleSpec::example(),
+                                [centre[0], centre[1]],
+                                0.0,
+                                &sim_ground,
+                                ground_z,
+                            )
+                        }
+                    };
+                    let _ = &state;
+                    drive_ground = Some(sim_ground);
                     world_instances = meshes;
                     for inst in world_instances.iter_mut() {
                         inst.emission = 1.0;
@@ -156,18 +178,16 @@ fn main() {
         }
 
         if let Some(state) = drive.as_mut() {
-            // Left stick x: steer. The sim's positive steer turns left, the stick's
+            // Left stick x: steer. The physics' positive steering is left; the stick's
             // positive x is right, so flip the sign.
             let mut input = nfsmw_sim::InputState::default();
             input.steer = (stick_x as f32 / -128.0).clamp(-1.0, 1.0);
             input.throttle = if (pad.buttons & SCE_CTRL_CROSS) != 0 { 1.0 } else { 0.0 };
             input.brake = if (pad.buttons & SCE_CTRL_SQUARE) != 0 { 1.0 } else { 0.0 };
             input.handbrake = if (pad.buttons & SCE_CTRL_RTRIGGER) != 0 { 1.0 } else { 0.0 };
-            for _ in 0..2 {
-                match drive_ground.as_ref() {
-                    Some(ground) => state.step(&input, ground),
-                    None => state.step(&input, &drive::Ground::empty()),
-                }
+            match drive_ground.as_ref() {
+                Some(ground) => state.step(&input, ground),
+                None => state.step(&input, &drive::SimGround { field: drive::Ground::empty() }),
             }
         } else {
             // Garage camera: stick orbits, D-Pad / triggers zoom, triangle resets.
@@ -195,7 +215,7 @@ fn main() {
 
         // Camera and frame.
         let (view, camera_pos) = if let Some(state) = drive.as_ref() {
-            let (eye, at) = chase_view(&state.car, state.ground_z, 8.0, 3.0);
+            let (eye, at) = chase_view(&state.car, 8.0, 3.0);
             (glam::camera::rh::view::look_at_mat4(eye, at, Vec3::Z), eye)
         } else {
             let dir_v = Vec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
@@ -240,8 +260,9 @@ fn main() {
         if frame_count % 300 == 0 {
             let msg = match drive.as_ref() {
                 Some(state) => format!(
-                    "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1}) speed={:.1}\n",
-                    state.car.pos[0], state.car.pos[1], state.car.speed
+                    "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1}\n",
+                    state.car.position().x, state.car.position().y, state.car.position().z,
+                    state.car.forward_speed()
                 ),
                 None => format!("[NFSMW-VITA] Frame {frame_count}: garage yaw={yaw:.2}\n"),
             };
