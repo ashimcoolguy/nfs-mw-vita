@@ -146,6 +146,7 @@ fn main() {
                         let mut g = drive::SimGround {
                             collision: blackbox_collision::CollisionWorld::new(grid),
                             surfaces: nfsmw_data::car::physics::SurfaceTable::default(),
+                            prop_boxes: Vec::new(),
                         };
                         let mut file = std::fs::File::open(dir.root().join(&index.stream_file)).unwrap();
                         for &t in &nearest {
@@ -153,8 +154,41 @@ fn main() {
                                 for pack in data.collision {
                                     g.collision.insert(pack);
                                 }
+                                // Placed props (parked cars among them) have no collision-pack
+                                // geometry: their spawner-linked instances carry an OBB each.
+                                for scenery in &data.scenery {
+                                    for (i, inst) in scenery.instances.iter().enumerate() {
+                                        let Some(info) = scenery.info_of(inst) else { continue };
+                                        if !scenery.override_hooks.iter().any(|h| h.instance_index as usize == i)
+                                        {
+                                            continue;
+                                        }
+                                        let m = inst.matrix_columns();
+                                        let centre_r = Vec3::new(m[3][0], m[3][1], m[3][2]);
+                                        // The instance's own bounds give the box its size: a
+                                        // car is roughly 4.5 x 1.5 x 1.8 m here.
+                                        let half_r = Vec3::new(
+                                            ((inst.bbox_max[0] - inst.bbox_min[0]) * 0.5).max(0.8),
+                                            ((inst.bbox_max[1] - inst.bbox_min[1]) * 0.5).max(0.6),
+                                            ((inst.bbox_max[2] - inst.bbox_min[2]) * 0.5).max(1.0),
+                                        );
+                                        // bConvertToBond: render (x, y, z) -> physics (-y, z, x);
+                                        // the axes map the same way (rows are directions).
+                                        let axes = [
+                                            Vec3::new(-m[0][1], m[0][2], m[0][0]),
+                                            Vec3::new(-m[1][1], m[1][2], m[1][0]),
+                                            Vec3::new(-m[2][1], m[2][2], m[2][0]),
+                                        ];
+                                        g.prop_boxes.push(drive::PropBox {
+                                            centre: Vec3::new(-centre_r.y, centre_r.z, centre_r.x),
+                                            axes,
+                                            half: half_r,
+                                        });
+                                    }
+                                }
                             }
                         }
+                        println!("[NFSMW-VITA] {} prop boxes", g.prop_boxes.len());
                         g
                     };
                     // The real vehicle physics: the M3 GTR's own pvehicle record. The physics

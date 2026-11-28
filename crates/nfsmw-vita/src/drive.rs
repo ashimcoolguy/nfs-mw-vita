@@ -32,6 +32,7 @@ pub fn load_track(
     // Which texture hashes the scenery of the spatial tiles names, so a huge shared
     // texture pool can be filtered down to what is referenced.
     let mut wanted_textures: HashMap<u32, ()> = HashMap::new();
+    let mut wanted_meshes: HashMap<u32, ()> = HashMap::new();
     for &t in tiles {
         if !index.sections[t].is_spatial() {
             continue;
@@ -47,8 +48,44 @@ pub fn load_track(
                 }
             }
         }
+        // The scenery's external meshes live in the shared X0 library; note which ones.
+        for scenery in &data.scenery {
+            for inst in &scenery.instances {
+                if let Some(info) = scenery.info_of(inst) {
+                    for &key in &info.solid_keys {
+                        if key != 0 {
+                            wanted_meshes.insert(key, ());
+                        }
+                    }
+                }
+            }
+        }
     }
-    println!("[NFSMW-VITA] {} textures referenced by the tiles", wanted_textures.len());
+    println!(
+        "[NFSMW-VITA] {} textures and {} library meshes referenced by the tiles",
+        wanted_textures.len(),
+        wanted_meshes.len()
+    );
+
+    // The X0 library solids bring their own textures; scan the wanted ones so the Y0 pool
+    // filter keeps them too.
+    for &t in tiles {
+        let section = &index.sections[t];
+        if section.is_spatial() || section.size == 0 || !section.name.eq_ignore_ascii_case("X0") {
+            continue;
+        }
+        let Ok(data) = load_section(&mut file, t, section) else { continue };
+        for solid in &data.solids {
+            if !wanted_meshes.contains_key(&solid.name_hash) {
+                continue;
+            }
+            for group in &solid.groups {
+                if let Some(hash) = group.diffuse_texture(solid) {
+                    wanted_textures.insert(hash, ());
+                }
+            }
+        }
+    }
 
     // A shared texture pool can hold a hundred megabytes: read it straight from the stream
     // with a keep-filter instead of parsing and discarding the whole section.
@@ -84,6 +121,96 @@ pub fn load_track(
         }
     }
 
+    // The tiles carry some of the library's textures themselves: put them up before the
+    // library meshes, whose draw ranges bake their material handles at upload time.
+    for &t in tiles {
+        let section = &index.sections[t];
+        if !section.is_spatial() {
+            continue;
+        }
+        let data = match load_section(&mut file, t, section) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        for (i, tex) in data.textures.iter().enumerate() {
+            if !wanted_textures.contains_key(&tex.name_hash) || materials.contains_key(&tex.name_hash) {
+                continue;
+            }
+            let pixels = data.decoded.get(i).and_then(Option::as_deref);
+            if let Some(handle) = blackbox_scene::upload_texture_predecoded(backend, tex, pixels) {
+                materials.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(tex))));
+            }
+        }
+    }
+
+    // Some world hashes live in the global texture file, not the track stream (the traffic
+    // cars' WINDOW_MASK is one): read GLOBALB.BUN for whatever is still missing.
+    if let Ok(bytes) = std::fs::read(dir.root().join("GLOBAL/GLOBALB.BUN")) {
+        let still: std::collections::HashSet<u32> = wanted_textures
+            .keys()
+            .filter(|h| !materials.contains_key(h))
+            .copied()
+            .collect();
+        if let Ok(packs) = blackbox_tpk::read_texture_packs_filtered(&bytes, |h| still.contains(&h)) {
+            let mut n = 0;
+            for tex in packs.into_iter().flat_map(|p| p.textures) {
+                if materials.contains_key(&tex.name_hash) {
+                    continue;
+                }
+                if let Some(handle) = blackbox_scene::upload_texture(backend, &tex) {
+                    materials.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(&tex))));
+                    n += 1;
+                }
+            }
+            println!("[NFSMW-VITA] GLOBALB uploaded {n} textures");
+        }
+    }
+
+    // Whatever is still missing (a hash can live in a file we do not read) draws neutral
+    // grey instead of the white fallback, so the shape stays readable.
+    for hash in wanted_textures.keys() {
+        if materials.contains_key(hash) {
+            continue;
+        }
+        let grey = [0x50u8; 4 * 4 * 4];
+        let handle = backend.create_texture(&blackbox_gfx::TextureDesc {
+            label: "texture fallback",
+            width: 4,
+            height: 4,
+            format: blackbox_gfx::PixelFormat::Rgba8,
+            mips: vec![&grey],
+        });
+        materials.insert(*hash, (handle, BlendMode::Opaque));
+    }
+
+    // The X0 library holds the track's shared solids (buildings, props); the tiles' scenery
+    // references them by hash. Upload only the referenced ones: the whole library blows the
+    // heap. Its meshes are drawn through the placing instances, never on their own.
+    let mut library: HashMap<u32, MeshHandle> = HashMap::new();
+    for &t in tiles {
+        let section = &index.sections[t];
+        if section.is_spatial() || section.size == 0 || !section.name.eq_ignore_ascii_case("X0") {
+            continue;
+        }
+        let data = match load_section(&mut file, t, section) {
+            Ok(d) => d,
+            Err(e) => {
+                println!("[NFSMW-VITA] library {t} failed: {e:#}");
+                continue;
+            }
+        };
+        let lookup = |hash: u32| materials.get(&hash).copied();
+        for solid in &data.solids {
+            if !wanted_meshes.contains_key(&solid.name_hash) {
+                continue;
+            }
+            if let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) {
+                library.insert(solid.name_hash, mesh);
+            }
+        }
+        println!("[NFSMW-VITA] library: {} of {} solids uploaded", library.len(), data.solids.len());
+    }
+
     let mut instances = Vec::new();
     for &t in tiles {
         let section = &index.sections[t];
@@ -98,7 +225,7 @@ pub fn load_track(
                 continue;
             }
         };
-        upload_section(backend, &data, &wanted_textures, materials, &mut instances);
+        upload_section(backend, &data, &wanted_textures, materials, &library, &mut instances);
     }
     instances
 }
@@ -110,6 +237,7 @@ fn upload_section(
     data: &SectionData,
     wanted: &HashMap<u32, ()>,
     materials: &mut HashMap<u32, (TextureHandle, BlendMode)>,
+    library: &HashMap<u32, MeshHandle>,
     instances: &mut Vec<Instance>,
 ) {
     for (i, tex) in data.textures.iter().enumerate() {
@@ -145,13 +273,21 @@ fn upload_section(
             meshes.insert(solid.name_hash, mesh);
         }
     }
-    // Every scenery instance draws its highest-detail solid with its authored matrix.
+    // Every scenery instance the player view draws: its highest-detail solid with its
+    // authored matrix. The exclude bits hide the variant copies stacked on one spot
+    // (three minivans share a position; the bits pick the one this view shows).
+    let rules = &blackbox_scenery::layout::MOST_WANTED.visibility;
     let mut placed = 0usize;
+    let mut hidden = 0usize;
     for scenery in &data.scenery {
         for inst in &scenery.instances {
+            if !inst.visible_in(rules.player_view, rules) {
+                hidden += 1;
+                continue;
+            }
             let Some(info) = scenery.info_of(inst) else { continue };
             let Some(&key) = info.solid_keys.first() else { continue };
-            let Some(&mesh) = meshes.get(&key) else { continue };
+            let Some(&mesh) = meshes.get(&key).or_else(|| library.get(&key)) else { continue };
             instances.push(Instance {
                 mesh,
                 transform: Mat4::from_cols_array_2d(&inst.matrix_columns()),
@@ -167,7 +303,7 @@ fn upload_section(
         }
     }
     let total = data.scenery.iter().map(|s| s.instances.len()).sum::<usize>();
-    println!("[NFSMW-VITA] section: {} solids, {placed}/{total} scenery instances placed", data.solids.len());
+    println!("[NFSMW-VITA] section: {} solids, {placed}/{total} placed, {hidden} view-hidden", data.solids.len());
 }
 
 impl LoadedModel {
@@ -325,6 +461,42 @@ fn cell(x: f32, y: f32) -> [i32; 2] {
 pub struct SimGround {
     pub collision: blackbox_collision::CollisionWorld,
     pub surfaces: nfsmw_data::car::physics::SurfaceTable,
+    /// The placed props' boxes in physics space (parked cars and other spawner-linked
+    /// scenery): the collision packs do not carry them, the game resolves them as props
+    /// (scenes/world/drive/props.rs). Each box is the instance transform with the OBB half
+    /// extents; the wall probes ray-cast them like any other wall.
+    pub prop_boxes: Vec<PropBox>,
+}
+
+/// One placed prop's oriented box in physics space.
+pub struct PropBox {
+    /// Centre in physics space.
+    pub centre: Vec3,
+    /// The box's world axes (columns of the render transform, mapped to physics).
+    pub axes: [Vec3; 3],
+    /// Half extents along those axes.
+    pub half: Vec3,
+}
+
+impl PropBox {
+    /// The nearest point of the box to `p`, or `None` if `p` is inside the box.
+    fn surface_normal(&self, p: Vec3) -> Option<(Vec3, f32)> {
+        let d = p - self.centre;
+        let local = Vec3::new(d.dot(self.axes[0]), d.dot(self.axes[1]), d.dot(self.axes[2]));
+        if local.x.abs() < self.half.x && local.y.abs() < self.half.y && local.z.abs() < self.half.z {
+            return None;
+        }
+        // The box face each axis pushes out of, deepest axis wins.
+        let over = Vec3::new(
+            local.x.abs() - self.half.x,
+            local.y.abs() - self.half.y,
+            local.z.abs() - self.half.z,
+        );
+        let axis = if over.x >= over.y && over.x >= over.z { 0 } else if over.y >= over.z { 1 } else { 2 };
+        let sign = if local[axis] >= 0.0 { 1.0 } else { -1.0 };
+        let normal = self.axes[axis] * sign;
+        Some((normal, -over[axis].max(0.0)))
+    }
 }
 
 impl SimGround {
@@ -333,6 +505,7 @@ impl SimGround {
         Self {
             collision: blackbox_collision::CollisionWorld::new(None),
             surfaces: nfsmw_data::car::physics::SurfaceTable::default(),
+            prop_boxes: Vec::new(),
         }
     }
 }
@@ -346,15 +519,35 @@ impl SimGround {
             skip_groups: true,
             ..blackbox_collision::RayOptions::default()
         };
-        let hit = self.collision.ray_cast(from.to_array(), to.to_array(), &options)?;
+        let hit = self.collision.ray_cast(from.to_array(), to.to_array(), &options);
         // Rear-facing one-way barriers pass.
-        if hit.kind == blackbox_collision::HitKind::Barrier
-            && hit.surface_flags & blackbox_collision::BARRIER_TWO_SIDED == 0
-            && !hit.front_facing
-        {
-            return None;
+        let pack_hit = hit.filter(|h| {
+            !(h.kind == blackbox_collision::HitKind::Barrier
+                && h.surface_flags & blackbox_collision::BARRIER_TWO_SIDED == 0
+                && !h.front_facing)
+        });
+        // The placed props: a point inside a box is pushed to its surface (the boxes are
+        // small, so the probe's own point catches them; a ray that clips an edge is found
+        // by sampling along it).
+        let mut best: Option<(Vec3, Vec3)> = pack_hit.map(|h| (Vec3::from(h.point), Vec3::from(h.normal)));
+        let mut best_t = pack_hit.as_ref().map(|h| h.t).unwrap_or(1.0);
+        for steps in 0..4 {
+            let p = from.lerp(to, steps as f32 / 3.0);
+            for (i, box_) in self.prop_boxes.iter().enumerate() {
+                if i >= self.prop_boxes.len() {
+                    break;
+                }
+                let Some((normal, depth)) = box_.surface_normal(p) else { continue };
+                // Depth < 0 means the sample is inside: push the sample out along the normal.
+                let point = if depth < 0.0 { p + normal * (-depth) } else { p };
+                let t = (point - from).length() / (to - from).length().max(1e-4);
+                if t < best_t {
+                    best_t = t;
+                    best = Some((point, normal));
+                }
+            }
         }
-        Some((Vec3::from(hit.point), Vec3::from(hit.normal)))
+        best
     }
 }
 
