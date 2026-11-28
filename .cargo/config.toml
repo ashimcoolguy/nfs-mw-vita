@@ -56,6 +56,4 @@ rustflags = ["-Zshare-generics=y"]
 # alignment sometimes leaves a smaller gap and fails with "segment 1 overlaps".
 [target.armv7-sony-vita-newlibeabihf]
 linker = "arm-vita-eabi-gcc"
-rustflags = [
-    "-C", "link-arg=-Wl,--section-start=.init_array=0x811b0000",
-]
+

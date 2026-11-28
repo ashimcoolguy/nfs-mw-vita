@@ -4483,17 +4483,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blackbox-chunk",
+ "blackbox-collision",
  "blackbox-gfx",
  "blackbox-hash",
  "blackbox-scene",
  "blackbox-solid",
  "blackbox-tpk",
+ "blackbox-vehicle",
  "bytemuck",
  "ea-compress",
  "game-install",
  "glam 0.34.1",
  "log",
  "nfsmw-data",
+ "nfsmw-sim",
 ]
 
 [[package]]

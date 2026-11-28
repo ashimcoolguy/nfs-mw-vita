@@ -14,6 +14,7 @@ blackbox-tpk = { path = "../../libs/blackbox-tpk" }
 blackbox-gfx = { path = "../../libs/blackbox-gfx" }
 blackbox-scene = { path = "../../libs/blackbox-scene" }
 blackbox-vehicle = { path = "../../libs/blackbox-vehicle" }
+blackbox-collision = { path = "../../libs/blackbox-collision" }
 blackbox-hash.workspace = true
 nfsmw-data = { path = "../nfsmw-data" }
 nfsmw-sim = { path = "../nfsmw-sim" }
