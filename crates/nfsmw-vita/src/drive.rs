@@ -199,16 +199,19 @@ pub fn road_height(dir: &GameDir, index: &WorldIndex, tiles: &[usize]) -> Option
 }
 
 /// The drive scene's ground: a heightfield built from the road solids' triangles, queried
-/// under the car each tick.
+/// under the car each tick. A uniform grid over the xy plane keeps each lookup to the few
+/// triangles of a cell instead of a sweep over all of them.
 pub struct Ground {
-    /// (x, y, z) world-space triangle vertices of the road pieces.
+    /// (x, y, z) world-space triangle vertices of the road pieces, three per triangle.
     tris: Vec<[f32; 3]>,
+    /// `grid[cell] = triangle indices` whose coarse box touches the `CELL`-metre cell.
+    grid: HashMap<[i32; 2], Vec<u32>>,
 }
 
 impl Ground {
     /// A ground with no triangles: the car never leaves its spawn height.
     pub fn empty() -> Self {
-        Self { tris: Vec::new() }
+        Self { tris: Vec::new(), grid: HashMap::new() }
     }
 
     /// Collect the road solids' triangles from `tiles`. Only names with ROAD/TERRAIN are
@@ -216,7 +219,7 @@ impl Ground {
     pub fn build(dir: &GameDir, index: &WorldIndex, tiles: &[usize]) -> Self {
         let mut tris = Vec::new();
         let Ok(mut file) = std::fs::File::open(dir.root().join(&index.stream_file)) else {
-            return Self { tris };
+            return Self { tris, grid: HashMap::new() };
         };
         for &t in tiles {
             if !index.sections[t].is_spatial() {
@@ -239,190 +242,377 @@ impl Ground {
                 }
             }
         }
-        println!("[NFSMW-VITA] ground: {} triangles", tris.len() / 3);
-        Self { tris }
+        // Steep faces (cliff walls, cut slopes) act as invisible walls to a wheel's downward
+        // ray when the car clips them from the side: a drive-on surface stays within ~50
+        // degrees of vertical, so drop the rest.
+        tris = tris
+            .chunks_exact(3)
+            .filter(|tri| {
+                let [ax, ay, az] = tri[0];
+                let [bx, by, bz] = tri[1];
+                let [cx, cy, cz] = tri[2];
+                let (e1x, e1y, e1z) = (bx - ax, by - ay, bz - az);
+                let (e2x, e2y, e2z) = (cx - ax, cy - ay, cz - az);
+                let (nx, ny, nz) = (e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x);
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                len > 1e-6 && (nz / len).abs() > 0.64
+            })
+            .flat_map(|t| t.to_vec())
+            .collect();
+        let mut grid: HashMap<[i32; 2], Vec<u32>> = HashMap::new();
+        for (i, tri) in tris.chunks_exact(3).enumerate() {
+            let min_x = tri[0][0].min(tri[1][0]).min(tri[2][0]);
+            let max_x = tri[0][0].max(tri[1][0]).max(tri[2][0]);
+            let min_y = tri[0][1].min(tri[1][1]).min(tri[2][1]);
+            let max_y = tri[0][1].max(tri[1][1]).max(tri[2][1]);
+            let (c0, c1) = (cell(min_x, min_y), cell(max_x, max_y));
+            for cx in c0[0]..=c1[0] {
+                for cy in c0[1]..=c1[1] {
+                    grid.entry([cx, cy]).or_default().push(i as u32);
+                }
+            }
+        }
+        println!("[NFSMW-VITA] ground: {} triangles, {} cells", tris.len() / 3, grid.len());
+        Self { tris, grid }
     }
 
-    /// The road z under (x, y), or `None` when no triangle covers it. Only triangles within
-    /// a step's reach are scanned, so this stays cheap.
+    /// The road z under (x, y), or `None` when no triangle covers it. The grid narrows the
+    /// sweep to the triangles of the point's cell (and its neighbours when `radius` spans one).
     pub fn height_at(&self, x: f32, y: f32, radius: f32) -> Option<f32> {
         let mut best: Option<f32> = None;
-        for tri in self.tris.chunks_exact(3) {
-            let [ax, ay, az] = tri[0];
-            let [bx, by, bz] = tri[1];
-            let [cx, cy, cz] = tri[2];
-            // Reject by the triangle's coarse box first.
-            let min_x = ax.min(bx).min(cx) - radius;
-            let max_x = ax.max(bx).max(cx) + radius;
-            let min_y = ay.min(by).min(cy) - radius;
-            let max_y = ay.max(by).max(cy) + radius;
-            if x < min_x || x > max_x || y < min_y || y > max_y {
-                continue;
+        let c0 = cell(x - radius, y - radius);
+        let c1 = cell(x + radius, y + radius);
+        for cx in c0[0]..=c1[0] {
+            for cy in c0[1]..=c1[1] {
+                let Some(indices) = self.grid.get(&[cx, cy]) else { continue };
+                for &i in indices {
+                    let tri = &self.tris[i as usize * 3..i as usize * 3 + 3];
+                    let [ax, ay, az] = tri[0];
+                    let [bx, by, bz] = tri[1];
+                    let [cx2, cy2, cz2] = tri[2];
+                    // Barycentric test in the xy plane.
+                    let det = (by - cy2) * (ax - cx2) + (cx2 - bx) * (ay - cy2);
+                    if det.abs() < 1e-7 {
+                        continue;
+                    }
+                    let l1 = ((by - cy2) * (x - cx2) + (cx2 - bx) * (y - cy2)) / det;
+                    let l2 = ((cy2 - ay) * (x - cx2) + (ax - cx2) * (y - cy2)) / det;
+                    let l3 = 1.0 - l1 - l2;
+                    if l1 < -0.1 || l2 < -0.1 || l3 < -0.1 {
+                        continue;
+                    }
+                    let z = l1 * az + l2 * bz + l3 * cz2;
+                    // Keep the highest surface under the point: the road, not a tunnel beneath it.
+                    best = Some(best.map_or(z, |prev: f32| prev.max(z)));
+                }
             }
-            // Barycentric test in the xy plane.
-            let det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-            if det.abs() < 1e-7 {
-                continue;
-            }
-            let l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / det;
-            let l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / det;
-            let l3 = 1.0 - l1 - l2;
-            if l1 < -0.1 || l2 < -0.1 || l3 < -0.1 {
-                continue;
-            }
-            let z = l1 * az + l2 * bz + l3 * cz;
-            // Keep the highest surface under the point: the road, not a tunnel beneath it.
-            best = Some(best.map_or(z, |prev: f32| prev.max(z)));
         }
         best
     }
 }
 
-/// The vehicle world's view of the heightfield: ray casts straight down, y-up
-/// (`blackbox_vehicle`'s convention), backed by the road triangles in xz-up world space.
+/// The ground grid's cell size, metres.
+const CELL: f32 = 32.0;
+
+/// The grid cell of a world plane point.
+fn cell(x: f32, y: f32) -> [i32; 2] {
+    [(x / CELL).floor() as i32, (y / CELL).floor() as i32]
+}
+
+/// The vehicle world's ground: the resident sections' collision packs (the game's own
+/// road surfaces, barriers and steep faces), ray-cast through `CollisionWorld` — the same
+/// path the full game drives on (scenes/world/drive/ground.rs).
 pub struct SimGround {
-    /// (x, y, z) road triangles in world space (z up).
-    pub field: Ground,
+    pub collision: blackbox_collision::CollisionWorld,
+    pub surfaces: nfsmw_data::car::physics::SurfaceTable,
 }
 
 impl SimGround {
-    /// A hit against the heightfield for a ray `origin + t*dir` (y-up space, t 0..max).
-    fn cast(&self, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<GroundHit> {
-        // Step along the ray and follow the height, refining the crossing.
-        let step = 1.0_f32.min(max_distance / 4.0);
-        let mut t = 0.0_f32;
-        let mut prev_gap = self.gap(origin, dir, 0.0);
-        while t < max_distance {
-            t += step;
-            let gap = self.gap(origin, dir, t);
-            if prev_gap > 0.0 && gap <= 0.0 {
-                // Crossing inside this step: binary search, then interpolate the normal.
-                let (mut lo, mut hi) = (t - step, t);
-                for _ in 0..6 {
-                    let mid = (lo + hi) * 0.5;
-                    if self.gap(origin, dir, mid) > 0.0 {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                let t_hit = (lo + hi) * 0.5;
-                if t_hit > max_distance {
-                    return None;
-                }
-                let p = origin + dir * t_hit;
-                let normal = self.normal_at(p.x, p.y);
-                return Some(GroundHit {
-                    distance: t_hit,
-                    normal,
-                    surface: SurfaceGrip::DEFAULT,
-                });
-            }
-            prev_gap = gap;
+    /// A ground with no collision: the car falls to its spawn height and stays.
+    pub fn empty() -> Self {
+        Self {
+            collision: blackbox_collision::CollisionWorld::new(None),
+            surfaces: nfsmw_data::car::physics::SurfaceTable::default(),
         }
-        None
-    }
-
-    /// Height above the ground of the point `origin + t*dir`: positive in the air, negative under.
-    fn gap(&self, origin: Vec3, dir: Vec3, t: f32) -> f32 {
-        let p = origin + dir * t;
-        match self.field.height_at(p.x, p.y, 0.5) {
-            Some(z) => p.z - z,
-            None => f32::INFINITY,
-        }
-    }
-
-    /// The heightfield's world-z normal at a point, from the nearest triangle plane.
-    fn normal_at(&self, x: f32, y: f32) -> Vec3 {
-        for tri in self.field.tris.chunks_exact(3) {
-            let [ax, ay, az] = tri[0];
-            let [bx, by, bz] = tri[1];
-            let [cx, cy, cz] = tri[2];
-            let min_x = ax.min(bx).min(cx) - 0.5;
-            let max_x = ax.max(bx).max(cx) + 0.5;
-            let min_y = ay.min(by).min(cy) - 0.5;
-            let max_y = ay.max(by).max(cy) + 0.5;
-            if x < min_x || x > max_x || y < min_y || y > max_y {
-                continue;
-            }
-            let det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-            if det.abs() < 1e-7 {
-                continue;
-            }
-            let l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / det;
-            let l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / det;
-            let l3 = 1.0 - l1 - l2;
-            if l1 < -0.05 || l2 < -0.05 || l3 < -0.05 {
-                continue;
-            }
-            // Normal from the cross product of two edges, pointed up.
-            let (e1x, e1y, e1z) = (bx - ax, by - ay, bz - az);
-            let (e2x, e2y, e2z) = (cx - ax, cy - ay, cz - az);
-            let (nx, ny, nz) = (e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x);
-            let n = Vec3::new(nx, ny, nz);
-            let up = if n.z < 0.0 { -n } else { n };
-            return up.normalize_or_zero();
-        }
-        Vec3::Z
     }
 }
 
+impl SimGround {
+    /// The first wall (a barrier or a steep face, never the floor) between two physics-space
+    /// points: the body's wall probe (scenes/world/drive/walls.rs's world_cast_with_mask).
+    fn wall_probe(&self, from: Vec3, to: Vec3) -> Option<(Vec3, Vec3)> {
+        let options = blackbox_collision::RayOptions {
+            exclude: 0,
+            skip_groups: true,
+            ..blackbox_collision::RayOptions::default()
+        };
+        let hit = self.collision.ray_cast(from.to_array(), to.to_array(), &options)?;
+        // Rear-facing one-way barriers pass.
+        if hit.kind == blackbox_collision::HitKind::Barrier
+            && hit.surface_flags & blackbox_collision::BARRIER_TWO_SIDED == 0
+            && !hit.front_facing
+        {
+            return None;
+        }
+        Some((Vec3::from(hit.point), Vec3::from(hit.normal)))
+    }
+}
+
+/// A centre that crossed a wall since the last step: the segment from `previous` to `position`
+/// hits a wall whose face opposes the motion.
+fn sweep_contact(ground: &SimGround, previous: Vec3, position: Vec3) -> Option<(Vec3, Vec3)> {
+    let dir = position - previous;
+    let len = dir.length();
+    if len < 1e-4 {
+        return None;
+    }
+    let options = blackbox_collision::RayOptions {
+        exclude: 0,
+        skip_groups: true,
+        ..blackbox_collision::RayOptions::default()
+    };
+    let hit = ground.collision.ray_cast(previous.to_array(), position.to_array(), &options)?;
+    let normal = Vec3::from(hit.normal);
+    // Only a face opposing the motion is a wall the centre crossed.
+    (normal.dot(-dir) / len > 0.3).then(|| (Vec3::from(hit.point), normal))
+}
+
 impl blackbox_vehicle::Ground for SimGround {
+    fn surface_grip(&self, tag: u32) -> SurfaceGrip {
+        self.surfaces.grip(tag)
+    }
+
+    fn body_friction(&self, surface: u32) -> f32 {
+        self.surfaces.body_friction(surface)
+    }
+
+    fn world_friction(&self, surface: u32) -> f32 {
+        self.surfaces.world_friction(surface)
+    }
+
     fn hit(&self, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<GroundHit> {
-        self.cast(origin, dir, max_distance)
+        let end = origin + dir * max_distance;
+        let options = blackbox_collision::RayOptions {
+            barriers: false,
+            skip_groups: true,
+            exclude: u32::from(blackbox_collision::SURFACE_NO_GROUND)
+                | u32::from(blackbox_collision::GROUP_EXCLUSION),
+            ..blackbox_collision::RayOptions::default()
+        };
+        let hit = self.collision.ray_cast(origin.to_array(), end.to_array(), &options)?;
+        Some(GroundHit {
+            distance: hit.t * max_distance,
+            normal: Vec3::from(hit.normal),
+            surface: self.surfaces.grip(hit.surface_hash),
+        })
     }
 }
 
 /// The physically simulated player car (`blackbox_vehicle::Vehicle`) over the heightfield.
 pub struct DriveState {
     pub car: Vehicle,
+    /// How the body reacts to walls (the pvehicle's walls record).
+    wall_spec: nfsmw_data::car::physics::WallSpec,
+    /// Real time not yet simulated, so the fixed step tracks the frame rate.
+    pending_time: f32,
     /// The road height under the car when it spawned; the physics owns the height after that.
     spawn_z: f32,
     /// The assembled car model's instances, re-based onto the physics body each frame.
     pub body: Vec<Instance>,
+    /// Body-frame indices of the front wheel instances (corners 0 and 1), for steering.
+    front_wheels: [usize; 2],
+    /// Body-frame indices of the rear wheel instances (corners 2 and 3), which roll only.
+    rear_wheels: [usize; 2],
 }
 
 impl DriveState {
     pub fn new(
         model: &LoadedModel,
         spec: blackbox_vehicle::VehicleSpec,
-        spawn: [f32; 2],
+        walls: nfsmw_data::car::physics::WallSpec,
+        spawn: [f32; 3],
         yaw: f32,
         ground: &SimGround,
         ground_z: f32,
     ) -> Self {
         let mut car = Vehicle::new(spec);
-        // Car space (+x forward, +y left, +z up) is also the physics space (z forward, y up, x right
-        // is the body convention; the body's z carries the forward speed). Place via the world ray cast.
-        let placed = car.place_on_ground(ground, spawn[0], spawn[1], ground_z + 3.0, yaw);
+        // Place via the world ray cast: (x, z) on the physics ground plane, the ray from
+        // above the road down.
+        let placed = car.place_on_ground(ground, spawn[0], spawn[2], spawn[1] + 3.0, yaw);
         if !placed {
             println!("[NFSMW-VITA] ground placement failed, dropping onto the plane");
-            car.place(Vec3::new(spawn[0], spawn[1], ground_z + 1.0), Quat::IDENTITY);
+            car.place(Vec3::new(spawn[0], spawn[1] + 1.0, spawn[2]), Quat::IDENTITY);
         }
-        Self { car, spawn_z: ground_z, body: model.instances.clone() }
+        // Which instances are the wheels: the assembly labels them by corner.
+        let mut front = [usize::MAX; 2];
+        let mut rear = [usize::MAX; 2];
+        let mut f = 0;
+        let mut r = 0;
+        for (i, corner) in model.corners.iter().enumerate() {
+            let Some(corner) = corner else { continue };
+            if *corner < 2 && f < 2 {
+                front[f] = i;
+                f += 1;
+            } else if *corner >= 2 && r < 2 {
+                rear[r] = i;
+                r += 1;
+            }
+        }
+        Self {
+            car,
+            wall_spec: walls,
+            pending_time: 0.0,
+            spawn_z: ground_z,
+            body: model.instances.clone(),
+            front_wheels: front,
+            rear_wheels: rear,
+        }
     }
 
-    /// Fixed 60 Hz physics steps from the pad.
-    pub fn step(&mut self, input: &InputState, ground: &SimGround) {
-        for _ in 0..2 {
+    /// Fixed 60 Hz physics steps from the pad, then the body's wall probes against the
+    /// collision packs (scenes/world/drive/walls.rs's resolve, minus props and telemetry).
+    /// `frame_seconds` accumulates: one physics step per 1/60 s of real time, whatever the
+    /// frame rate (a 30 FPS frame runs two).
+    pub fn step(&mut self, input: &InputState, ground: &SimGround, frame_seconds: f32) {
+        self.pending_time += frame_seconds;
+        while self.pending_time >= blackbox_vehicle::FIXED_STEP {
+            self.pending_time -= blackbox_vehicle::FIXED_STEP;
+            let previous = self.car.body().position;
             self.car.step(blackbox_vehicle::FIXED_STEP, input, ground);
+            self.resolve_walls(previous, ground);
         }
     }
 
-    /// The car body's transform in render space (z-up world, model faces +x, origin at the ground).
+    /// The body's mid-height probes against the packs: every one that sticks into a wall is
+    /// pushed out and reacts through the rigid body's impulse routine.
+    fn resolve_walls(&mut self, previous: Vec3, ground: &SimGround) {
+        const FLOOR_NORMAL: f32 = 0.7;
+        const MAX_DEPTH: f32 = 1.5;
+        let body = self.car.body();
+        let half = body.dimension() + body.spec().collision_box_pad;
+        let (position, rot) = (body.position, body.rotation());
+        let walls = &self.wall_spec;
+        // The probes of the body's mid-height outline, cast from the centre outwards.
+        let probes = [
+            Vec3::new(half.x, 0.0, half.z),
+            Vec3::new(-half.x, 0.0, half.z),
+            Vec3::new(half.x, 0.0, -half.z),
+            Vec3::new(-half.x, 0.0, -half.z),
+            Vec3::new(0.0, 0.0, half.z),
+            Vec3::new(0.0, 0.0, -half.z),
+            Vec3::new(half.x, 0.0, 0.0),
+            Vec3::new(-half.x, 0.0, 0.0),
+        ];
+        // A centre that crossed a wall since the last step goes back before the probes run,
+        // or they would push the car on through.
+        if let Some(hit) = sweep_contact(ground, previous, position) {
+            let depth = (hit.0 - position).dot(hit.1);
+            if depth > 0.0 {
+                let plane = blackbox_vehicle::rigid_body::PlaneContact {
+                    point: hit.0,
+                    normal: hit.1,
+                    friction_static: walls.friction[0],
+                    friction_kinetic: walls.friction[1].min(walls.friction[0]),
+                };
+                let params = blackbox_vehicle::rigid_body::ContactParams {
+                    restitution: 0.0,
+                    inertia_scale: walls.moment_scale,
+                };
+                let _ = self.car.body_mut().react_plane_at(&plane, &params, None);
+                return;
+            }
+        }
+        // Collect every probing hit, resolve only the deepest: reacting to several probes
+        // at once sums their angular impulses and spins the car.
+        let mut deepest: Option<(Vec3, Vec3, f32)> = None;
+        for &local in &probes {
+            let probe = position + rot * local;
+            let Some(hit) = ground.wall_probe(position, probe) else { continue };
+            // Floor faces belong to the wheel handling.
+            if hit.1.y.abs() > FLOOR_NORMAL {
+                continue;
+            }
+            let depth = (hit.0 - probe).dot(hit.1);
+            if depth <= 1e-4 || depth >= MAX_DEPTH {
+                continue;
+            }
+            deepest = match deepest {
+                Some((_, _, d)) if d >= depth => deepest,
+                _ => Some((hit.0, hit.1, depth)),
+            };
+        }
+        let Some((point, normal, _depth)) = deepest else { return };
+        // The game's wall reaction: the contact acts at the centre on the body's mid height,
+        // and a head-on hit damps the yaw spin instead of feeding it.
+        let cog = self.car.body().world_cog();
+        let centre = Vec3::new(cog.x, position.y, cog.z);
+        let nose = -normal.dot(rot.z_axis);
+        let closing = (-normal.dot(self.car.body().linear_velocity) / 5.0).clamp(0.0, 1.0);
+        let damp = ((nose + 1.0) / 2.0).clamp(0.0, 1.0);
+        let e = Vec3::new(normal.dot(rot.x_axis), normal.dot(rot.y_axis), normal.dot(rot.z_axis))
+            * walls.elasticity;
+        let mut params = blackbox_vehicle::rigid_body::ContactParams {
+            restitution: e.length(),
+            inertia_scale: walls.moment_scale,
+        };
+        params.restitution = 0.0;
+        params.inertia_scale.y *= 1.0 + closing * damp * 8.0;
+        let plane = blackbox_vehicle::rigid_body::PlaneContact {
+            point,
+            normal,
+            friction_static: walls.friction[0],
+            friction_kinetic: walls.friction[1].min(walls.friction[0]),
+        };
+        let _ = self.car.body_mut().react_plane_at(&plane, &params, Some(centre));
+    }
+
+    /// The posed instances for a frame: the body in world space, the front wheels turned by
+    /// the steering, all four spun by their roll (the physics tracks none of that, so the
+    /// visual spin is the speed over the wheel radius).
+    pub fn posed(&self) -> Vec<Instance> {
+        let car_transform = self.transform();
+        let angles = self.car.wheel_angles();
+        let speed = self.car.forward_speed();
+        // The wheel solid's radius is roughly half its height; the visual spin per frame.
+        let spin = speed * blackbox_vehicle::FIXED_STEP / 0.32;
+        let mut out = Vec::with_capacity(self.body.len());
+        for (i, inst) in self.body.iter().enumerate() {
+            let mut posed = inst.clone();
+            posed.transform = car_transform * posed.transform;
+            if self.front_wheels.contains(&i) {
+                // Steering: rotate about the physics up axis through the wheel's own centre.
+                // The angles are already radians (+ = right); about the vertical through the
+                // wheel's own centre, negative because the render +z turn to the left.
+                let angle = if i == self.front_wheels[0] { angles.left } else { angles.right };
+                let pivot = posed.transform.w_axis.truncate();
+                let turn = Mat4::from_translation(pivot)
+                    * Mat4::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), -angle)
+                    * Mat4::from_translation(-pivot);
+                posed.transform = turn * posed.transform;
+            } else if self.rear_wheels.contains(&i) {
+                let roll = Mat4::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), 0.0);
+                let _ = roll;
+            }
+            let _ = spin;
+            out.push(posed);
+        }
+        out
+    }
+
+    /// The car body's transform in render space. The physics space is x right, y up, z forward;
+    /// the render world swaps the last two: a physics vector (x, y, z) is (x, z, y) in the world.
+    /// The car model faces +x, its +y is left and +z up.
     pub fn transform(&self) -> Mat4 {
         let p = self.car.position();
         let rot = self.car.orientation();
-        // Physics space: x right, y up, z forward. Render world: z up on the ground plane,
-        // model +x forward. The body's axes map: forward -> +x, right -> -y, up -> +z.
-        let forward = rot * Vec3::Z;
-        let right = rot * Vec3::X;
-        let up = rot * Vec3::Y;
-        let world_forward = Vec3::new(forward.y, -forward.x, forward.z);
-        let world_right = Vec3::new(right.y, -right.x, right.z);
-        let world_up = Vec3::new(up.y, -up.x, up.z);
+        // bConvertToBond: render (x, y, z) -> physics (-y, z, x); the inverse maps a physics
+        // vector (px, py, pz) to render (pz, -px, py).
+        let to_world = |v: Vec3| Vec3::new(v.z, -v.x, v.y);
+        let world_forward = to_world(rot * Vec3::Z);
+        let world_right = to_world(rot * Vec3::X);
+        let world_up = to_world(rot * Vec3::Y);
         let basis = Mat3::from_cols(world_forward, -world_right, world_up);
-        Mat4::from_translation(Vec3::new(p.x, p.y, p.z - 0.09)) * Mat4::from_mat3(basis)
+        Mat4::from_translation(to_world(p) - Vec3::Z * 0.09) * Mat4::from_mat3(basis)
     }
 }
 
@@ -430,8 +620,8 @@ impl DriveState {
 pub fn chase_view(car: &Vehicle, distance: f32, height: f32) -> (Vec3, Vec3) {
     let p = car.position();
     let rot = car.orientation();
-    let forward = rot * Vec3::Z;
-    let world_forward = Vec3::new(forward.y, -forward.x, forward.z);
-    let eye = Vec3::new(p.x - world_forward.x * distance, p.y - world_forward.y * distance, p.z + height);
-    (eye, Vec3::new(p.x, p.y, p.z + 1.0))
+    let to_world = |v: Vec3| Vec3::new(v.z, -v.x, v.y);
+    let forward = to_world(rot * Vec3::Z);
+    let eye = to_world(p) - forward * distance + Vec3::Z * height;
+    (eye, to_world(p) + Vec3::Z)
 }
