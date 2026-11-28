@@ -20,6 +20,7 @@ unsafe extern "C" {
     pub fn scePowerSetGpuClockFrequency(freq: i32) -> i32;
     pub fn scePowerSetGpuXbarClockFrequency(freq: i32) -> i32;
     pub fn sceKernelPowerTick(tick_type: i32) -> i32;
+    pub fn sceKernelGetSystemTimeWide() -> u64;
     pub fn sceClibPrintf(fmt: *const u8, ...) -> i32;
     pub fn sceIoMkdir(dir: *const u8, mode: u32) -> i32;
 }

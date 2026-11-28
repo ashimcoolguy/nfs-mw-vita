@@ -379,9 +379,12 @@ impl RenderBackend for VitaGlBackend {
                 sys::glVertexPointer(3, sys::GL_FLOAT, stride, 0 as *const _);
 
                 // The world's baked texture shading draws full-bright (emission 1) without the
-                // vertices' occlusion bytes; the car keeps its baked shading.
+                // vertices' occlusion bytes; the car keeps its baked shading, except lit lamps,
+                // whose Prelit draws are unlit too.
                 sys::glColor4f(1.0, 1.0, 1.0, 1.0);
-                if instance.emission >= 1.0 {
+                let full_bright = instance.emission >= 1.0
+                    || mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Prelit);
+                if full_bright {
                     sys::glDisableClientState(sys::GL_COLOR_ARRAY);
                 } else {
                     sys::glEnableClientState(sys::GL_COLOR_ARRAY);
