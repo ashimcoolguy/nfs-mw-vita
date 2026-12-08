@@ -36,8 +36,10 @@ pub struct TileStream {
     bought: HashMap<u32, ()>,
     /// Hashes the stream bun walk has not covered yet.
     pending: HashMap<u32, ()>,
-    /// The running background walk of the stream bun (`None` when idle).
-    bun_worker: Option<std::thread::JoinHandle<Vec<blackbox_tpk::Texture>>>,
+    /// The running background walk of the stream bun: the hash snapshot it searches
+    /// for, and its handle. Walks take ~0.4 s and new misses pile up meanwhile — only
+    /// the snapshot's hashes are resolved on collect, the rest keep waiting.
+    bun_worker: Option<(std::collections::HashSet<u32>, std::thread::JoinHandle<Vec<blackbox_tpk::Texture>>)>,
 }
 
 /// One resident tile: its own GPU meshes and texture hashes, its scene contributions.
@@ -121,6 +123,9 @@ impl TileStream {
         let Ok(data) = load_section(&mut file, x0, &self.index.sections[x0]) else { return };
         let mut wanted = HashMap::new();
         for solid in &data.solids {
+            if !crate::drive::drawn(solid) {
+                continue;
+            }
             for group in &solid.groups {
                 if let Some(hash) = group.diffuse_texture(solid) {
                     wanted.insert(hash, ());
@@ -130,6 +135,9 @@ impl TileStream {
         self.fill_missing(backend, &wanted);
         let lookup = |hash: u32| self.materials.get(&hash).copied();
         for solid in &data.solids {
+            if !crate::drive::drawn(solid) {
+                continue;
+            }
             crate::drive::log_giant_solid(solid);
             if let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) {
                 self.library.insert(solid.name_hash, mesh);
@@ -247,29 +255,36 @@ impl TileStream {
     fn spawn_bun_walk(&mut self) {
         let wanted: std::collections::HashSet<u32> = self.pending.keys().copied().collect();
         let path = self.dir.root().join("TRACKS/STREAML2RA.BUN");
-        self.bun_worker = Some(std::thread::spawn(move || {
+        let search = wanted.clone();
+        let worker = std::thread::spawn(move || {
             let Ok(mut file) = std::fs::File::open(path) else {
                 return Vec::new();
             };
-            let Ok(packs) = blackbox_tpk::read_texture_packs_ranged(&mut file, |h| wanted.contains(&h)) else {
+            let Ok(packs) = blackbox_tpk::read_texture_packs_ranged(&mut file, |h| search.contains(&h)) else {
                 return Vec::new();
             };
             packs.into_iter().flat_map(|p| p.textures).collect()
-        }));
+        });
+        self.bun_worker = Some((wanted, worker));
     }
 
     /// Collects a finished stream-bun walk: uploads what it found and redirects the grey
     /// stand-ins to the real textures (the meshes keep their baked handles, the backend
-    /// draws through [`RenderBackend::redirect_texture`]). Called once per frame.
+    /// draws through [`RenderBackend::redirect_texture`]). Re-arms itself while pending
+    /// hashes remain, so a drive never waits on a tile load for its textures. Called
+    /// once per frame.
     pub fn poll_bun(&mut self, backend: &mut dyn RenderBackend) {
-        if !self.bun_worker.as_ref().is_some_and(|w| w.is_finished()) {
+        if self.bun_worker.is_none() && !self.pending.is_empty() {
+            self.spawn_bun_walk();
+        }
+        if !self.bun_worker.as_ref().is_some_and(|(_, w)| w.is_finished()) {
             return;
         }
-        let Some(worker) = self.bun_worker.take() else {
+        let Some((wanted, worker)) = self.bun_worker.take() else {
             return;
         };
         let Ok(found) = worker.join() else {
-            self.pending.clear();
+            self.pending.retain(|h, ()| !wanted.contains(h));
             return;
         };
         let mut uploaded = 0usize;
@@ -287,7 +302,9 @@ impl TileStream {
             self.bought.insert(tex.name_hash, ());
             uploaded += 1;
         }
-        self.pending.clear();
+        // Only the walked snapshot resolves: misses are final (the bun has no such
+        // hash), hashes queued during the walk keep waiting for the next one.
+        self.pending.retain(|h, ()| !wanted.contains(h));
         if uploaded > 0 {
             println!("[NFSMW-VITA] stream bun redirected {uploaded} textures");
         }
@@ -400,6 +417,9 @@ impl TileStream {
         // Which hashes the tile's solids name; its own textures upload first.
         let mut wanted = HashMap::new();
         for solid in &data.solids {
+            if !crate::drive::drawn(solid) {
+                continue;
+            }
             for group in &solid.groups {
                 if let Some(hash) = group.diffuse_texture(solid) {
                     wanted.insert(hash, ());

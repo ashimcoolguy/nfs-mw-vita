@@ -29,6 +29,13 @@ pub fn log_giant_solid(solid: &blackbox_solid::Solid) {
     }
 }
 
+/// Whole-city panorama impostors (`PAN_*`): billboards kilometres across, meant for the
+/// horizon under the original's distance fog. Without the fog pass they hang over the
+/// road as a wall of stretched texture (the leaf wall) — the drive view leaves them out.
+pub fn drawn(solid: &blackbox_solid::Solid) -> bool {
+    !solid.name.starts_with("PAN_")
+}
+
 /// Uploads one tile's textures and solids, then places its scenery instances. The tile's
 /// own solid meshes go into `meshes` (their handles, for the stream's unload).
 fn upload_section(
@@ -45,6 +52,9 @@ fn upload_section(
     // Upload each solid once: it may serve both as a placed piece and as a scenery mesh.
     let mut own: HashMap<u32, MeshHandle> = HashMap::new();
     for solid in &data.solids {
+        if !drawn(solid) {
+            continue;
+        }
         log_giant_solid(solid);
         if let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) {
             instances.push(Instance {
