@@ -5,16 +5,29 @@ use std::io::{Read, Seek};
 
 use blackbox_gfx::{BlendMode, Instance, InstanceKey, MeshHandle, RenderBackend, Shading, TextureHandle};
 use blackbox_vehicle::{GroundHit, SurfaceGrip, Vehicle};
-use glam::{Mat3, Mat4, Quat, Vec3};
 use game_install::GameDir;
+use glam::{Mat3, Mat4, Quat, Vec3};
 use nfsmw_data::world::{SectionData, WorldIndex, load_section};
 use nfsmw_sim::InputState;
 
 use crate::loader::LoadedModel;
 
-
 /// The scene keeps the world instances grouped by tile: the stream reports each tile's
 /// block, so unloading is a `drain` of the block and a shift of the later bases.
+///
+/// A solid far larger than anything a road scene owns is a stripped-down impostor or a
+/// mis-sized card (the leaf wall): logged, so the offender can be named and skipped.
+pub fn log_giant_solid(solid: &blackbox_solid::Solid) {
+    let size = [
+        solid.bounds_max[0] - solid.bounds_min[0],
+        solid.bounds_max[1] - solid.bounds_min[1],
+        solid.bounds_max[2] - solid.bounds_min[2],
+    ];
+    let biggest = size.iter().cloned().fold(0.0f32, f32::max);
+    if biggest > 25.0 {
+        println!("[NFSMW-VITA] giant solid {}: {:.1} x {:.1} x {:.1}", solid.name, size[0], size[1], size[2]);
+    }
+}
 
 /// Uploads one tile's textures and solids, then places its scenery instances. The tile's
 /// own solid meshes go into `meshes` (their handles, for the stream's unload).
@@ -32,6 +45,7 @@ fn upload_section(
     // Upload each solid once: it may serve both as a placed piece and as a scenery mesh.
     let mut own: HashMap<u32, MeshHandle> = HashMap::new();
     for solid in &data.solids {
+        log_giant_solid(solid);
         if let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) {
             instances.push(Instance {
                 mesh,
@@ -82,7 +96,7 @@ fn upload_section(
 }
 
 /// The scene-side alias the tile stream calls: one tile's upload (textures it owns,
-/// solids, scenery through the shared library).
+/// solids, scenery through the shared library, its prop boxes).
 pub fn upload_tile(
     backend: &mut dyn RenderBackend,
     data: &SectionData,
@@ -100,4 +114,3 @@ impl LoadedModel {
         self.instances.clone()
     }
 }
-

@@ -13,10 +13,10 @@ use std::path::Path;
 
 use backend::VitaGlBackend;
 use blackbox_gfx::{FrameParams, Projection, RenderBackend};
-use physics::{DriveState, SimGround, chase_view};
 use game_install::GameDir;
 use glam::Vec3;
 use nfsmw_sim::InputState;
+use physics::{DriveState, SimGround, chase_view};
 use sys::*;
 
 const TRACK: &str = "L2RA";
@@ -25,24 +25,6 @@ const TRACK: &str = "L2RA";
 fn clamp_range(base: usize, count: usize, len: usize) -> std::ops::Range<usize> {
     let start = base.min(len);
     start..(base.saturating_add(count)).min(len)
-}
-
-/// Reads the collision packs of tile `t` (the stream hands out the tile index).
-fn read_packs(
-    dir: &GameDir,
-    index: &nfsmw_data::world::WorldIndex,
-    t: usize,
-) -> Vec<blackbox_collision::CollisionPack> {
-    if !index.sections[t].is_spatial() {
-        return Vec::new();
-    }
-    let Ok(mut file) = std::fs::File::open(dir.root().join(&index.stream_file)) else {
-        return Vec::new();
-    };
-    match nfsmw_data::world::load_section(&mut file, t, &index.sections[t]) {
-        Ok(data) => data.collision,
-        Err(_) => Vec::new(),
-    }
 }
 
 fn init_vita_runtime() {
@@ -158,31 +140,30 @@ fn main() {
                     let mut sim_ground = SimGround {
                         collision: blackbox_collision::CollisionWorld::new(stream.index.collision_grid.clone()),
                         surfaces: nfsmw_data::car::physics::SurfaceTable::default(),
-                        prop_boxes: Vec::new(),
                     };
                     let mut world: Vec<blackbox_gfx::Instance> = Vec::new();
                     for load in spawn_updates {
-                        // The pack goes in with `insert`: the grid already indexes the
+                        // The packs go in with `insert`: the grid already indexes the
                         // install's sections (the game streams them the same way).
-                        for pack in read_packs(&dir, &stream.index, load.tile) {
+                        for pack in load.packs {
                             sim_ground.collision.insert(pack);
                         }
-                        let prop_base = sim_ground.prop_boxes.len();
-                        sim_ground.prop_boxes.extend(load.prop_boxes);
-                        stream.commit(load.tile, world.len(), prop_base);
+                        stream.commit(load.tile, world.len());
                         world.extend(load.instances);
                     }
                     println!(
-                        "[NFSMW-VITA] World: {} instances, {} tiles resident, {} prop boxes",
+                        "[NFSMW-VITA] World: {} instances, {} tiles resident",
                         world.len(),
-                        stream.resident_count(),
-                        sim_ground.prop_boxes.len()
+                        stream.resident_count()
                     );
                     // Road height: a ray straight down through the loaded packs at the
                     // spawn point (the game's own placement ray), not a guess from bounds.
                     let spawn_phys = [-spawn_map_y, spawn_map_x];
                     let ground_z = sim_ground.road_y(spawn_phys[0], spawn_phys[1], 300.0).unwrap_or(145.0);
-                    println!("[NFSMW-VITA] Road height at spawn ({spawn_map_x:.0},{spawn_map_y:.0}) tile {}: {ground_z:.1}", stream.index.sections[spawn_tile].name);
+                    println!(
+                        "[NFSMW-VITA] Road height at spawn ({spawn_map_x:.0},{spawn_map_y:.0}) tile {}: {ground_z:.1}",
+                        stream.index.sections[spawn_tile].name
+                    );
                     // The real vehicle physics: the M3 GTR's own pvehicle record. The physics
                     // data also carries the road-surface grip table.
                     let phys_data = nfsmw_data::car::physics::PhysicsData::load(&dir).ok();
@@ -278,12 +259,10 @@ fn main() {
             // Physics space back to the world map: (x, y, z) -> (z, -x) on the map plane.
             let (map_x, map_y) = (p.z, -p.x);
             for load in stream.update(&mut backend, map_x, map_y) {
-                for pack in read_packs(&dir, &stream.index, load.tile) {
+                for pack in load.packs {
                     ground.collision.insert(pack);
                 }
-                let prop_base = ground.prop_boxes.len();
-                ground.prop_boxes.extend(load.prop_boxes);
-                stream.commit(load.tile, world_instances.len(), prop_base);
+                stream.commit(load.tile, world_instances.len());
                 let mut batch = load.instances;
                 for inst in batch.iter_mut() {
                     inst.emission = 1.0;
@@ -291,15 +270,15 @@ fn main() {
                 world_instances.extend(batch);
             }
             if let Some(unload) = stream.unload_far(&mut backend, map_x, map_y) {
-                if unload.section != 0 {
-                    ground.collision.remove(unload.section);
+                // Every pack the tile carried goes — a leftover one stays behind as a
+                // wall nobody sees.
+                for section in &unload.sections {
+                    ground.collision.remove(*section);
                 }
                 // Drop the tile's blocks; clamp the ranges so a stale base cannot panic.
                 let scene = clamp_range(unload.scene_base, unload.scene_count, world_instances.len());
                 world_instances.drain(scene);
-                let props = clamp_range(unload.prop_base, unload.prop_count, ground.prop_boxes.len());
-                ground.prop_boxes.drain(props);
-                stream.shift_bases_after(unload.scene_base, unload.scene_count, unload.prop_base, unload.prop_count);
+                stream.shift_bases_after(unload.scene_base, unload.scene_count);
             }
         }
 
@@ -308,7 +287,9 @@ fn main() {
             projection: Projection::PerspectiveInfiniteReverse {
                 fov_y: 55.0f32.to_radians(),
                 aspect: 960.0 / 544.0,
-                near: 0.1,
+                // Half a metre: nearer planes shred depth precision at the map's
+                // two-kilometre coordinates, and distant buildings z-fight.
+                near: 0.5,
             },
             camera_position: camera_pos,
             light_dir: Vec3::new(-0.4, -0.3, -1.0).normalize(),
@@ -343,15 +324,26 @@ fn main() {
 
         frame_count += 1;
         if frame_count % 300 == 0 {
-            let msg = match drive.as_ref() {
-                Some(state) => format!(
+            let msg = match (drive.as_ref(), drive_ground.as_ref()) {
+                (Some(state), Some(ground)) => {
+                    let p = state.car.position();
+                    let under = ground.road_y(p.x, p.z, p.y + 5.0);
+                    format!(
+                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?}\n",
+                        p.x,
+                        p.y,
+                        p.z,
+                        state.car.forward_speed()
+                    )
+                }
+                (Some(state), None) => format!(
                     "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1}\n",
                     state.car.position().x,
                     state.car.position().y,
                     state.car.position().z,
                     state.car.forward_speed()
                 ),
-                None => format!("[NFSMW-VITA] Frame {frame_count}: garage yaw={yaw:.2}\n"),
+                (None, _) => format!("[NFSMW-VITA] Frame {frame_count}: garage yaw={yaw:.2}\n"),
             };
             unsafe {
                 sceClibPrintf(msg.as_ptr());

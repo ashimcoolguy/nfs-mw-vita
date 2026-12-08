@@ -6,8 +6,8 @@ use std::io::Read;
 
 use blackbox_gfx::{Instance, InstanceKey, MeshHandle, RenderBackend};
 use blackbox_vehicle::{GroundHit, SurfaceGrip, Vehicle};
-use glam::{Mat3, Mat4, Quat, Vec3};
 use game_install::GameDir;
+use glam::{Mat3, Mat4, Quat, Vec3};
 use nfsmw_data::world::{SectionData, WorldIndex, load_section};
 use nfsmw_sim::InputState;
 
@@ -19,42 +19,6 @@ use crate::loader::LoadedModel;
 pub struct SimGround {
     pub collision: blackbox_collision::CollisionWorld,
     pub surfaces: nfsmw_data::car::physics::SurfaceTable,
-    /// The placed props' boxes in physics space (parked cars and other spawner-linked
-    /// scenery): the collision packs do not carry them, the game resolves them as props
-    /// (scenes/world/drive/props.rs). Each box is the instance transform with the OBB half
-    /// extents; the wall probes ray-cast them like any other wall.
-    pub prop_boxes: Vec<PropBox>,
-}
-
-/// One placed prop's oriented box in physics space.
-pub struct PropBox {
-    /// Centre in physics space.
-    pub centre: Vec3,
-    /// The box's world axes (columns of the render transform, mapped to physics).
-    pub axes: [Vec3; 3],
-    /// Half extents along those axes.
-    pub half: Vec3,
-}
-
-impl PropBox {
-    /// The nearest point of the box to `p`, or `None` if `p` is inside the box.
-    fn surface_normal(&self, p: Vec3) -> Option<(Vec3, f32)> {
-        let d = p - self.centre;
-        let local = Vec3::new(d.dot(self.axes[0]), d.dot(self.axes[1]), d.dot(self.axes[2]));
-        if local.x.abs() < self.half.x && local.y.abs() < self.half.y && local.z.abs() < self.half.z {
-            return None;
-        }
-        // The box face each axis pushes out of, deepest axis wins.
-        let over = Vec3::new(
-            local.x.abs() - self.half.x,
-            local.y.abs() - self.half.y,
-            local.z.abs() - self.half.z,
-        );
-        let axis = if over.x >= over.y && over.x >= over.z { 0 } else if over.y >= over.z { 1 } else { 2 };
-        let sign = if local[axis] >= 0.0 { 1.0 } else { -1.0 };
-        let normal = self.axes[axis] * sign;
-        Some((normal, -over[axis].max(0.0)))
-    }
 }
 
 impl SimGround {
@@ -63,7 +27,6 @@ impl SimGround {
         Self {
             collision: blackbox_collision::CollisionWorld::new(None),
             surfaces: nfsmw_data::car::physics::SurfaceTable::default(),
-            prop_boxes: Vec::new(),
         }
     }
 
@@ -97,28 +60,7 @@ impl SimGround {
                 && h.surface_flags & blackbox_collision::BARRIER_TWO_SIDED == 0
                 && !h.front_facing)
         });
-        // The placed props: a point inside a box is pushed to its surface (the boxes are
-        // small, so the probe's own point catches them; a ray that clips an edge is found
-        // by sampling along it).
-        let mut best: Option<(Vec3, Vec3)> = pack_hit.map(|h| (Vec3::from(h.point), Vec3::from(h.normal)));
-        let mut best_t = pack_hit.as_ref().map(|h| h.t).unwrap_or(1.0);
-        for steps in 0..4 {
-            let p = from.lerp(to, steps as f32 / 3.0);
-            for (i, box_) in self.prop_boxes.iter().enumerate() {
-                if i >= self.prop_boxes.len() {
-                    break;
-                }
-                let Some((normal, depth)) = box_.surface_normal(p) else { continue };
-                // Depth < 0 means the sample is inside: push the sample out along the normal.
-                let point = if depth < 0.0 { p + normal * (-depth) } else { p };
-                let t = (point - from).length() / (to - from).length().max(1e-4);
-                if t < best_t {
-                    best_t = t;
-                    best = Some((point, normal));
-                }
-            }
-        }
-        best
+        pack_hit.map(|h| (Vec3::from(h.point), Vec3::from(h.normal)))
     }
 }
 
@@ -130,11 +72,8 @@ fn sweep_contact(ground: &SimGround, previous: Vec3, position: Vec3) -> Option<(
     if len < 1e-4 {
         return None;
     }
-    let options = blackbox_collision::RayOptions {
-        exclude: 0,
-        skip_groups: true,
-        ..blackbox_collision::RayOptions::default()
-    };
+    let options =
+        blackbox_collision::RayOptions { exclude: 0, skip_groups: true, ..blackbox_collision::RayOptions::default() };
     let hit = ground.collision.ray_cast(previous.to_array(), position.to_array(), &options)?;
     let normal = Vec3::from(hit.normal);
     // Only a face opposing the motion is a wall the centre crossed.
@@ -159,8 +98,7 @@ impl blackbox_vehicle::Ground for SimGround {
         let options = blackbox_collision::RayOptions {
             barriers: false,
             skip_groups: true,
-            exclude: u32::from(blackbox_collision::SURFACE_NO_GROUND)
-                | u32::from(blackbox_collision::GROUP_EXCLUSION),
+            exclude: u32::from(blackbox_collision::SURFACE_NO_GROUND) | u32::from(blackbox_collision::GROUP_EXCLUSION),
             ..blackbox_collision::RayOptions::default()
         };
         let hit = self.collision.ray_cast(origin.to_array(), end.to_array(), &options)?;
@@ -278,10 +216,8 @@ impl DriveState {
                     friction_static: walls.friction[0],
                     friction_kinetic: walls.friction[1].min(walls.friction[0]),
                 };
-                let params = blackbox_vehicle::rigid_body::ContactParams {
-                    restitution: 0.0,
-                    inertia_scale: walls.moment_scale,
-                };
+                let params =
+                    blackbox_vehicle::rigid_body::ContactParams { restitution: 0.0, inertia_scale: walls.moment_scale };
                 let _ = self.car.body_mut().react_plane_at(&plane, &params, None);
                 return;
             }
@@ -313,12 +249,9 @@ impl DriveState {
         let nose = -normal.dot(rot.z_axis);
         let closing = (-normal.dot(self.car.body().linear_velocity) / 5.0).clamp(0.0, 1.0);
         let damp = ((nose + 1.0) / 2.0).clamp(0.0, 1.0);
-        let e = Vec3::new(normal.dot(rot.x_axis), normal.dot(rot.y_axis), normal.dot(rot.z_axis))
-            * walls.elasticity;
-        let mut params = blackbox_vehicle::rigid_body::ContactParams {
-            restitution: e.length(),
-            inertia_scale: walls.moment_scale,
-        };
+        let e = Vec3::new(normal.dot(rot.x_axis), normal.dot(rot.y_axis), normal.dot(rot.z_axis)) * walls.elasticity;
+        let mut params =
+            blackbox_vehicle::rigid_body::ContactParams { restitution: e.length(), inertia_scale: walls.moment_scale };
         params.restitution = 0.0;
         params.inertia_scale.y *= 1.0 + closing * damp * 8.0;
         let plane = blackbox_vehicle::rigid_body::PlaneContact {
@@ -341,7 +274,7 @@ impl DriveState {
         let spin = speed * blackbox_vehicle::FIXED_STEP / 0.32;
         let mut out = Vec::with_capacity(self.body.len());
         for (i, inst) in self.body.iter().enumerate() {
-            let mut posed = inst.clone();
+            let mut posed = *inst;
             posed.transform = car_transform * posed.transform;
             if self.front_wheels.contains(&i) {
                 // Steering: rotate about the physics up axis through the wheel's own centre.

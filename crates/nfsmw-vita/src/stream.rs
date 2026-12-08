@@ -10,7 +10,6 @@ use game_install::GameDir;
 use nfsmw_data::world::{SectionData, WorldIndex, load_section};
 
 use crate::drive::upload_tile;
-use crate::physics::PropBox;
 
 /// How far from the car a tile stays loaded, metres (a tile's own radius adds to it).
 const RADIUS: f32 = 350.0;
@@ -42,11 +41,8 @@ struct Tile {
     /// Where the tile's instance block sits in the scene's world list, and its length.
     scene_base: usize,
     scene_count: usize,
-    /// The tile's collision pack section number, for `CollisionWorld::remove_from_grid`.
-    collision_section: u32,
-    /// Where the tile's prop boxes sit in `SimGround::prop_boxes`, and their count.
-    prop_base: usize,
-    prop_count: usize,
+    /// The collision packs' section numbers (a tile may carry several), for `remove`.
+    collision_sections: Vec<u32>,
 }
 
 /// The scene-side result of loading one tile.
@@ -54,21 +50,20 @@ pub struct TileLoad {
     /// The streaming section index the tile came from (the `commit` key).
     pub tile: usize,
     pub instances: Vec<Instance>,
-    pub prop_boxes: Vec<PropBox>,
-    /// The collision pack's section number (0 when the tile has none).
-    pub section: u32,
+    /// The tile's collision packs, to insert into the physics world (already parsed —
+    /// no second read of the section).
+    pub packs: Vec<blackbox_collision::CollisionPack>,
+    /// The packs' section numbers (deduped), for `remove` on unload.
+    pub sections: Vec<u32>,
 }
 
 /// The scene-side effect of unloading one tile.
 pub struct TileUnload {
-    /// The collision pack's section number to drop (0 when there was none).
-    pub section: u32,
+    /// The collision packs' section numbers to drop.
+    pub sections: Vec<u32>,
     /// The instance block to drop from the scene's world list.
     pub scene_base: usize,
     pub scene_count: usize,
-    /// The prop-box range to drop from `SimGround::prop_boxes`.
-    pub prop_base: usize,
-    pub prop_count: usize,
 }
 
 impl TileStream {
@@ -124,6 +119,7 @@ impl TileStream {
         self.fill_missing(backend, &wanted);
         let lookup = |hash: u32| self.materials.get(&hash).copied();
         for solid in &data.solids {
+            crate::drive::log_giant_solid(solid);
             if let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) {
                 self.library.insert(solid.name_hash, mesh);
             }
@@ -134,17 +130,15 @@ impl TileStream {
     /// Uploads the wanted hashes still missing: the Y0 pool (filtered), GLOBALB.BUN, then
     /// a neutral grey fallback so shapes stay readable.
     fn fill_missing(&mut self, backend: &mut dyn RenderBackend, wanted: &HashMap<u32, ()>) {
-        let missing: std::collections::HashSet<u32> = wanted
-            .keys()
-            .filter(|h| !self.materials.contains_key(h))
-            .copied()
-            .collect();
+        let missing: std::collections::HashSet<u32> =
+            wanted.keys().filter(|h| !self.materials.contains_key(h)).copied().collect();
         if missing.is_empty() {
             return;
         }
         self.fill_from_pool(backend, &missing);
         self.fill_from_globalb(backend, &missing);
         let grey = [0x50u8; 4 * 4 * 4];
+        let mut greyed = 0usize;
         for &hash in missing.iter() {
             if self.materials.contains_key(&hash) {
                 continue;
@@ -157,6 +151,10 @@ impl TileStream {
                 mips: vec![&grey],
             });
             self.materials.insert(hash, (handle, BlendMode::Opaque));
+            greyed += 1;
+        }
+        if greyed > 0 {
+            println!("[NFSMW-VITA] {greyed} textures fell back to grey (the grey block on the map)");
         }
     }
 
@@ -172,9 +170,7 @@ impl TileStream {
             return;
         }
         let mut scoped = (&mut file).take(u64::from(section.size));
-        if let Ok(packs) =
-            blackbox_tpk::read_texture_packs_ranged(&mut scoped, |h| missing.contains(&h))
-        {
+        if let Ok(packs) = blackbox_tpk::read_texture_packs_ranged(&mut scoped, |h| missing.contains(&h)) {
             let mut n = 0;
             for tex in packs.into_iter().flat_map(|p| p.textures) {
                 self.pooled.insert(tex.name_hash, ());
@@ -182,8 +178,7 @@ impl TileStream {
                     continue;
                 }
                 if let Some(handle) = crate::texfix::upload(backend, &tex) {
-                    self.materials
-                        .insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(&tex))));
+                    self.materials.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(&tex))));
                     n += 1;
                 }
             }
@@ -195,11 +190,8 @@ impl TileStream {
 
     /// Uploads the missing hashes GLOBALB.BUN carries.
     fn fill_from_globalb(&mut self, backend: &mut dyn RenderBackend, missing: &std::collections::HashSet<u32>) {
-        let still: std::collections::HashSet<u32> = missing
-            .iter()
-            .filter(|h| !self.materials.contains_key(h))
-            .copied()
-            .collect();
+        let still: std::collections::HashSet<u32> =
+            missing.iter().filter(|h| !self.materials.contains_key(h)).copied().collect();
         if still.is_empty() {
             return;
         }
@@ -213,8 +205,7 @@ impl TileStream {
                     continue;
                 }
                 if let Some(handle) = crate::texfix::upload(backend, &tex) {
-                    self.materials
-                        .insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(&tex))));
+                    self.materials.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(&tex))));
                     n += 1;
                 }
             }
@@ -259,39 +250,30 @@ impl TileStream {
         loads
     }
 
-    /// Records where the scene stored tile `t`'s blocks (its instance range in the world
-    /// list, its prop-box range), so [`Self::unload_far`] can tell the scene what to drop.
-    pub fn commit(&mut self, t: usize, scene_base: usize, prop_base: usize) {
+    /// Records where the scene stored tile `t`'s block (its instance range in the world
+    /// list), so [`Self::unload_far`] can tell the scene what to drop.
+    pub fn commit(&mut self, t: usize, scene_base: usize) {
         let Some(tile) = self.resident.get_mut(&t) else { return };
         tile.scene_base = scene_base;
-        tile.prop_base = prop_base;
     }
 
     /// After a tile's blocks were drained out of the scene's lists, every tile placed
-    /// after it shifts down by the drained lengths. Each base compares against the
-    /// drained block's own base in its own list.
-    pub fn shift_bases_after(&mut self, scene_base: usize, scene: usize, prop_base: usize, props: usize) {
+    /// after it shifts down by the drained lengths (each base compares against the
+    /// drained block's own base in its own list).
+    pub fn shift_bases_after(&mut self, scene_base: usize, scene: usize) {
         for tile in self.resident.values_mut() {
             if tile.scene_base > scene_base {
                 tile.scene_base -= scene;
-            }
-            if tile.prop_base > prop_base {
-                tile.prop_base -= props;
             }
         }
     }
 
     /// Unloads the farthest resident tile beyond the radius, if there is one — one per
     /// call, so the scene's block bases stay consistent across a drain (they shift by the
-    /// removed lengths). The scene drops the tile's collision pack, prop boxes and ground
+    /// removed lengths). The scene drops the tile's collision packs and ground
     /// triangles; the GPU resources go here.
     pub fn unload_far(&mut self, backend: &mut dyn RenderBackend, x: f32, y: f32) -> Option<TileUnload> {
-        let mut far: Vec<usize> = self
-            .resident
-            .keys()
-            .copied()
-            .filter(|&t| !self.in_radius(t, x, y))
-            .collect();
+        let mut far: Vec<usize> = self.resident.keys().copied().filter(|&t| !self.in_radius(t, x, y)).collect();
         far.sort_by(|&a, &b| {
             let da = self.distance_sq(a, x, y);
             let db = self.distance_sq(b, x, y);
@@ -308,11 +290,9 @@ impl TileStream {
             }
         }
         Some(TileUnload {
-            section: tile.collision_section,
+            sections: tile.collision_sections,
             scene_base: tile.scene_base,
             scene_count: tile.scene_count,
-            prop_base: tile.prop_base,
-            prop_count: tile.prop_count,
         })
     }
 
@@ -327,13 +307,13 @@ impl TileStream {
         (c[0] - x).powi(2) + (c[1] - y).powi(2)
     }
 
-    /// Loads one tile: its textures, solids, scenery, collision pack and props.
+    /// Loads one tile: its textures, solids, scenery, collision packs and props.
     fn load_tile(&mut self, backend: &mut dyn RenderBackend, t: usize) -> Option<TileLoad> {
         if !self.index.sections[t].is_spatial() {
             return None;
         }
         let mut file = std::fs::File::open(self.dir.root().join(&self.index.stream_file)).ok()?;
-        let data = load_section(&mut file, t, &self.index.sections[t]).ok()?;
+        let mut data = load_section(&mut file, t, &self.index.sections[t]).ok()?;
         // Which hashes the tile's solids name; its own textures upload first.
         let mut wanted = HashMap::new();
         for solid in &data.solids {
@@ -351,58 +331,20 @@ impl TileStream {
             let pixels = data.decoded.get(i).and_then(Option::as_deref);
             if let Some(handle) = crate::texfix::upload_predecoded(backend, tex, pixels) {
                 owned_textures.push(tex.name_hash);
-                self.materials
-                    .insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(tex))));
+                self.materials.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(tex))));
             }
         }
         self.fill_missing(backend, &wanted);
+        // The tile's collision packs go straight to the physics world; a tile may carry
+        // several packs, each with its own section number to remove on unload.
+        let packs = std::mem::take(&mut data.collision);
+        let mut sections: Vec<u32> = packs.iter().map(|p| p.section).collect();
+        sections.sort_unstable();
+        sections.dedup();
         // Upload the tile's own solids, place its scenery through the library.
         let mut instances = Vec::new();
         let mut meshes = Vec::new();
-        upload_tile(
-            backend,
-            &data,
-            &self.materials,
-            &self.library,
-            &mut instances,
-            &mut meshes,
-        );
-        // The tile's collision pack and placed props, for the physics world.
-        let mut collision_section = 0u32;
-        let mut prop_boxes = Vec::new();
-        for pack in &data.collision {
-            collision_section = pack.section;
-        }
-        let rules = &blackbox_scenery::layout::MOST_WANTED.visibility;
-        for scenery in &data.scenery {
-            for (i, inst) in scenery.instances.iter().enumerate() {
-                if scenery.info_of(inst).is_none() {
-                    continue;
-                }
-                if !inst.visible_in(rules.player_view, rules) {
-                    continue;
-                }
-                if !scenery.override_hooks.iter().any(|h| h.instance_index as usize == i) {
-                    continue;
-                }
-                let m = inst.matrix_columns();
-                let centre_r = glam::Vec3::new(m[3][0], m[3][1], m[3][2]);
-                let half_r = glam::Vec3::new(
-                    ((inst.bbox_max[0] - inst.bbox_min[0]) * 0.5).max(0.8),
-                    ((inst.bbox_max[1] - inst.bbox_min[1]) * 0.5).max(0.6),
-                    ((inst.bbox_max[2] - inst.bbox_min[2]) * 0.5).max(1.0),
-                );
-                prop_boxes.push(PropBox {
-                    centre: glam::Vec3::new(-centre_r.y, centre_r.z, centre_r.x),
-                    axes: [
-                        glam::Vec3::new(-m[0][1], m[0][2], m[0][0]),
-                        glam::Vec3::new(-m[1][1], m[1][2], m[1][0]),
-                        glam::Vec3::new(-m[2][1], m[2][2], m[2][0]),
-                    ],
-                    half: half_r,
-                });
-            }
-        }
+        upload_tile(backend, &data, &self.materials, &self.library, &mut instances, &mut meshes);
         self.resident.insert(
             t,
             Tile {
@@ -410,16 +352,9 @@ impl TileStream {
                 textures: owned_textures,
                 scene_base: 0,
                 scene_count: instances.len(),
-                collision_section,
-                prop_base: 0,
-                prop_count: prop_boxes.len(),
+                collision_sections: sections.clone(),
             },
         );
-        Some(TileLoad {
-            tile: t,
-            instances,
-            prop_boxes,
-            section: collision_section,
-        })
+        Some(TileLoad { tile: t, instances, packs, sections })
     }
 }
