@@ -1,9 +1,12 @@
-//! Texture upload for the vitaGL backend: punch-through alpha is baked into the pixels,
-//! because `glAlphaTest` does not survive the host's core-profile GL through Vita3K, and
-//! every texture keeps its mip chain, because a lone top mip shimmers and smears.
+//! Texture upload for the vitaGL backend. Ordinary textures go up in their native
+//! compressed format with the whole stored mip chain (the GL pool is 32 MiB — decoded
+//! RGBA chains for the world's textures do not fit, and uploads start failing as grey
+//! and garbled surfaces). Punch-through textures (leaf cards, fences) decode to RGBA8
+//! with the alpha threshold baked into the pixels, because `glAlphaTest` does not
+//! survive the host's core-profile GL through Vita3K.
 
 use blackbox_gfx::{PixelFormat, RenderBackend, TextureDesc, TextureHandle};
-use blackbox_tpk::{AlphaUsage, Texture};
+use blackbox_tpk::{AlphaUsage, PixelFormat as TpkFormat, Texture};
 
 /// Uploads `t` with its full mip chain; punch-through textures decode to RGBA8 with the
 /// alpha threshold baked (alpha < 128 becomes 0, else 255), so the cut-out needs no
@@ -12,27 +15,85 @@ pub fn upload(backend: &mut dyn RenderBackend, t: &Texture) -> Option<TextureHan
     upload_predecoded(backend, t, None)
 }
 
-/// Like [`upload`], with the RGBA8 the loader already decoded as level 0.
+/// Like [`upload`]; the pre-decoded level 0 is unused (the native path keeps the
+/// compressed data, the punch-through path re-decodes every level).
 pub fn upload_predecoded(
     backend: &mut dyn RenderBackend,
     t: &Texture,
-    decoded: Option<&[u8]>,
+    _decoded: Option<&[u8]>,
 ) -> Option<TextureHandle> {
-    if t.alpha_usage != AlphaUsage::PunchThrough {
-        return blackbox_scene::upload_texture_predecoded(backend, t, decoded);
+    match (t.alpha_usage, t.format) {
+        (AlphaUsage::PunchThrough, _) | (_, TpkFormat::P8 | TpkFormat::Other(_) | TpkFormat::Argb8888) => {
+            upload_decoded(backend, t)
+        }
+        (_, TpkFormat::Dxt1 | TpkFormat::Dxt3 | TpkFormat::Dxt5) => upload_native(backend, t),
     }
-    // Bake the cut-out into every level of the chain (decode each, threshold alpha).
-    let count = (0..t.mip_levels.min(32)).take_while(|&level| t.mip(level).is_some()).count();
-    if count == 0 {
+}
+
+/// The compressed texture, up as stored. An incomplete chain (the data ends above 1x1)
+/// is not mipmap-complete, so it drops to the lone top level and linear sampling instead.
+fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<TextureHandle> {
+    let format = match t.format {
+        TpkFormat::Dxt1 => PixelFormat::Bc1,
+        TpkFormat::Dxt3 => PixelFormat::Bc2,
+        TpkFormat::Dxt5 => PixelFormat::Bc3,
+        // Raw RGBA never comes here: Argb8888 is stored BGRA and must re-order through
+        // the decoder, a raw upload swaps the paint's red and blue.
+        _ => return None,
+    };
+    let mut mips: Vec<&[u8]> = Vec::new();
+    for level in 0..t.mip_levels {
+        let Some(data) = t.mip(level) else { break };
+        mips.push(data);
+        let w = (t.width >> level).max(1);
+        let h = (t.height >> level).max(1);
+        if w == 1 && h == 1 {
+            break;
+        }
+    }
+    if mips.is_empty() {
         return None;
     }
-    let mut mips = Vec::with_capacity(count);
-    for level in 0..count {
-        let mut rgba = blackbox_tpk::decode_mip_rgba8(t, level as u32)?;
-        for p in rgba.as_chunks_mut::<4>().0 {
-            p[3] = if p[3] < 128 { 0 } else { 255 };
+    if mips.len() > 1 {
+        let last = mips.len() - 1;
+        let tiny = (t.width >> last).max(1) == 1 && (t.height >> last).max(1) == 1;
+        if !tiny {
+            mips.truncate(1);
+        }
+    }
+    Some(backend.create_texture(&TextureDesc { label: &t.name, width: t.width, height: t.height, format, mips }))
+}
+
+/// Punch-through and exotic formats decode to RGBA8, the alpha threshold baked into
+/// every level.
+fn upload_decoded(backend: &mut dyn RenderBackend, t: &Texture) -> Option<TextureHandle> {
+    let punch = t.alpha_usage == AlphaUsage::PunchThrough;
+    let mut mips: Vec<Vec<u8>> = Vec::new();
+    for level in 0..t.mip_levels {
+        let Some(mut rgba) = blackbox_tpk::decode_mip_rgba8(t, level) else {
+            break;
+        };
+        if punch {
+            for p in rgba.as_chunks_mut::<4>().0 {
+                p[3] = if p[3] < 128 { 0 } else { 255 };
+            }
         }
         mips.push(rgba);
+        let w = (t.width >> level).max(1);
+        let h = (t.height >> level).max(1);
+        if w == 1 && h == 1 {
+            break;
+        }
+    }
+    if mips.is_empty() {
+        return None;
+    }
+    if mips.len() > 1 {
+        let last = mips.len() - 1;
+        let tiny = (t.width >> last).max(1) == 1 && (t.height >> last).max(1) == 1;
+        if !tiny {
+            mips.truncate(1);
+        }
     }
     let refs: Vec<&[u8]> = mips.iter().map(|m| &m[..]).collect();
     Some(backend.create_texture(&TextureDesc {
@@ -44,20 +105,19 @@ pub fn upload_predecoded(
     }))
 }
 
-/// Uploads `desc` to a fresh GL texture. RGBA8 gets its whole mip chain with mipmapped
-/// sampling; compressed formats get level 0 only — the host rejects compressed uploads
-/// of the small levels (their sizes leave the 4×4 block grid), so those sample linear.
+/// Uploads `desc` to a fresh GL texture: every mip level it carries, mipmapped sampling.
+/// Compressed levels pass the exact block-grid byte size — the stored slice should
+/// already match it, and a mismatched size crashes the host driver.
 pub fn upload_gl(desc: &TextureDesc<'_>) -> u32 {
     let mut id = 0u32;
     unsafe {
         crate::sys::glGenTextures(1, &mut id);
         crate::sys::glBindTexture(crate::sys::GL_TEXTURE_2D, id);
 
-        let chain = desc.format == PixelFormat::Rgba8 && desc.mips.len() > 1;
         crate::sys::glTexParameteri(
             crate::sys::GL_TEXTURE_2D,
             crate::sys::GL_TEXTURE_MIN_FILTER,
-            if chain { crate::sys::GL_LINEAR_MIPMAP_LINEAR } else { crate::sys::GL_LINEAR },
+            if desc.mips.len() > 1 { crate::sys::GL_LINEAR_MIPMAP_LINEAR } else { crate::sys::GL_LINEAR },
         );
         crate::sys::glTexParameteri(
             crate::sys::GL_TEXTURE_2D,
@@ -70,10 +130,8 @@ pub fn upload_gl(desc: &TextureDesc<'_>) -> u32 {
         let mut w = desc.width as i32;
         let mut h = desc.height as i32;
         for (level, mip_data) in desc.mips.iter().enumerate() {
-            if level > 0 && desc.format != PixelFormat::Rgba8 {
-                break;
-            }
             let level = level as i32;
+            let block = |bytes: i32| (w + 3) / 4 * (h + 3) / 4 * bytes;
             match desc.format {
                 PixelFormat::Bc1 => crate::sys::glCompressedTexImage2D(
                     crate::sys::GL_TEXTURE_2D,
@@ -82,7 +140,7 @@ pub fn upload_gl(desc: &TextureDesc<'_>) -> u32 {
                     w,
                     h,
                     0,
-                    mip_data.len() as i32,
+                    block(8),
                     mip_data.as_ptr() as *const _,
                 ),
                 PixelFormat::Bc2 => crate::sys::glCompressedTexImage2D(
@@ -92,7 +150,7 @@ pub fn upload_gl(desc: &TextureDesc<'_>) -> u32 {
                     w,
                     h,
                     0,
-                    mip_data.len() as i32,
+                    block(16),
                     mip_data.as_ptr() as *const _,
                 ),
                 PixelFormat::Bc3 => crate::sys::glCompressedTexImage2D(
@@ -102,7 +160,7 @@ pub fn upload_gl(desc: &TextureDesc<'_>) -> u32 {
                     w,
                     h,
                     0,
-                    mip_data.len() as i32,
+                    block(16),
                     mip_data.as_ptr() as *const _,
                 ),
                 PixelFormat::Rgba8 => crate::sys::glTexImage2D(

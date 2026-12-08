@@ -258,6 +258,7 @@ fn main() {
             let p = state.car.position();
             // Physics space back to the world map: (x, y, z) -> (z, -x) on the map plane.
             let (map_x, map_y) = (p.z, -p.x);
+            stream.poll_bun(&mut backend);
             for load in stream.update(&mut backend, map_x, map_y) {
                 for pack in load.packs {
                     ground.collision.insert(pack);

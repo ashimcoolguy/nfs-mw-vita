@@ -30,6 +30,14 @@ pub struct TileStream {
     /// Textures read out of the Y0 pool at least once: a later tile's missing hash is
     /// looked up here before falling back to grey (the pool is re-read filtered, cheap).
     pooled: HashMap<u32, ()>,
+    /// Hashes resolved out of TRACKS/STREAML2RA.BUN. They stay resident for the whole
+    /// drive: the grey stand-ins baked into the meshes redirect to them, so a tile's
+    /// unload must not destroy them.
+    bought: HashMap<u32, ()>,
+    /// Hashes the stream bun walk has not covered yet.
+    pending: HashMap<u32, ()>,
+    /// The running background walk of the stream bun (`None` when idle).
+    bun_worker: Option<std::thread::JoinHandle<Vec<blackbox_tpk::Texture>>>,
 }
 
 /// One resident tile: its own GPU meshes and texture hashes, its scene contributions.
@@ -77,6 +85,9 @@ impl TileStream {
             library: HashMap::new(),
             resident: HashMap::new(),
             pooled: HashMap::new(),
+            bought: HashMap::new(),
+            pending: HashMap::new(),
+            bun_worker: None,
         };
         stream.load_shared(backend);
         Some(stream)
@@ -136,7 +147,21 @@ impl TileStream {
             return;
         }
         self.fill_from_pool(backend, &missing);
-        self.fill_from_globalb(backend, &missing);
+        self.fill_from_bun(backend, &missing, "GLOBAL/GLOBALB.BUN");
+        // InGameA.bun carries five world hashes GLOBALB and the pool lack (the grey
+        // objects on the map); the sixth is generated at runtime, no file has it.
+        self.fill_from_bun(backend, &missing, "GLOBAL/InGameA.bun");
+        // Everything else is looked for in TRACKS/STREAML2RA.BUN (the stream bun: half a
+        // gigabyte, the walk costs ~0.4 s) in the background; meanwhile a grey stand-in
+        // shows and `poll_bun` redirects it to the real texture once found.
+        for &hash in missing.iter() {
+            if !self.materials.contains_key(&hash) {
+                self.pending.insert(hash, ());
+            }
+        }
+        if self.bun_worker.is_none() && !self.pending.is_empty() {
+            self.spawn_bun_walk();
+        }
         let grey = [0x50u8; 4 * 4 * 4];
         let mut greyed = 0usize;
         for &hash in missing.iter() {
@@ -152,6 +177,7 @@ impl TileStream {
             });
             self.materials.insert(hash, (handle, BlendMode::Opaque));
             greyed += 1;
+            println!("[NFSMW-VITA]   grey fallback {hash:08X}");
         }
         if greyed > 0 {
             println!("[NFSMW-VITA] {greyed} textures fell back to grey (the grey block on the map)");
@@ -188,14 +214,14 @@ impl TileStream {
         }
     }
 
-    /// Uploads the missing hashes GLOBALB.BUN carries.
-    fn fill_from_globalb(&mut self, backend: &mut dyn RenderBackend, missing: &std::collections::HashSet<u32>) {
+    /// Uploads the missing hashes a global bundle carries (GLOBALB.BUN, InGameA.bun).
+    fn fill_from_bun(&mut self, backend: &mut dyn RenderBackend, missing: &std::collections::HashSet<u32>, rel: &str) {
         let still: std::collections::HashSet<u32> =
             missing.iter().filter(|h| !self.materials.contains_key(h)).copied().collect();
         if still.is_empty() {
             return;
         }
-        let Ok(bytes) = std::fs::read(self.dir.root().join("GLOBAL/GLOBALB.BUN")) else {
+        let Ok(bytes) = std::fs::read(self.dir.root().join(rel)) else {
             return;
         };
         if let Ok(packs) = blackbox_tpk::read_texture_packs_filtered(&bytes, |h| still.contains(&h)) {
@@ -210,8 +236,60 @@ impl TileStream {
                 }
             }
             if n > 0 {
-                println!("[NFSMW-VITA] GLOBALB uploaded {n} textures");
+                println!("[NFSMW-VITA] {rel} uploaded {n} textures");
             }
+        }
+    }
+
+    /// Starts the background walk of TRACKS/STREAML2RA.BUN for the pending hashes. The
+    /// walk streams the file with seeks and reads only the wanted images' byte ranges,
+    /// so it needs no slice of the half-gigabyte file in the Vita's budget.
+    fn spawn_bun_walk(&mut self) {
+        let wanted: std::collections::HashSet<u32> = self.pending.keys().copied().collect();
+        let path = self.dir.root().join("TRACKS/STREAML2RA.BUN");
+        self.bun_worker = Some(std::thread::spawn(move || {
+            let Ok(mut file) = std::fs::File::open(path) else {
+                return Vec::new();
+            };
+            let Ok(packs) = blackbox_tpk::read_texture_packs_ranged(&mut file, |h| wanted.contains(&h)) else {
+                return Vec::new();
+            };
+            packs.into_iter().flat_map(|p| p.textures).collect()
+        }));
+    }
+
+    /// Collects a finished stream-bun walk: uploads what it found and redirects the grey
+    /// stand-ins to the real textures (the meshes keep their baked handles, the backend
+    /// draws through [`RenderBackend::redirect_texture`]). Called once per frame.
+    pub fn poll_bun(&mut self, backend: &mut dyn RenderBackend) {
+        if !self.bun_worker.as_ref().is_some_and(|w| w.is_finished()) {
+            return;
+        }
+        let Some(worker) = self.bun_worker.take() else {
+            return;
+        };
+        let Ok(found) = worker.join() else {
+            self.pending.clear();
+            return;
+        };
+        let mut uploaded = 0usize;
+        for tex in found {
+            // The tile that owned the grey stand-in may have unloaded it meanwhile; a
+            // texture nothing references is not worth uploading.
+            let Some((old, _)) = self.materials.get(&tex.name_hash).copied() else {
+                continue;
+            };
+            let Some(handle) = crate::texfix::upload(backend, &tex) else {
+                continue;
+            };
+            backend.redirect_texture(old, Some(handle));
+            self.materials.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(&tex))));
+            self.bought.insert(tex.name_hash, ());
+            uploaded += 1;
+        }
+        self.pending.clear();
+        if uploaded > 0 {
+            println!("[NFSMW-VITA] stream bun redirected {uploaded} textures");
         }
     }
 
@@ -285,6 +363,11 @@ impl TileStream {
             backend.destroy_mesh(*handle);
         }
         for hash in &tile.textures {
+            // A stream-bun texture stays: other tiles' meshes redirect their grey
+            // stand-ins to it, destroying it would leave them on a dead handle.
+            if self.bought.contains_key(hash) {
+                continue;
+            }
             if let Some((handle, _)) = self.materials.remove(hash) {
                 backend.destroy_texture(handle);
             }
