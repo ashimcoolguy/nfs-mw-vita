@@ -4,11 +4,10 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use blackbox_gfx::{
-    BackendInfo, Capabilities, CaptureId, DrawRange, EffectLayer, Environment, FrameParams,
-    FrameStatus, GlossyMaterial, GlossyMaterialHandle, GraphicsApi, GraphicsSettings,
-    Instance, LightingRig, MeshDesc, MeshHandle, PixelFormat, RenderBackend, RenderError,
-    RenderStats, Resolved, RgbaImage, TextureDesc, TextureHandle, UiLayer, UiTextureId,
-    UiTexturePatch,
+    BackendInfo, Capabilities, CaptureId, DrawRange, EffectLayer, Environment, FrameParams, FrameStatus,
+    GlossyMaterial, GlossyMaterialHandle, GraphicsApi, GraphicsSettings, Instance, LightingRig, MeshDesc, MeshHandle,
+    PixelFormat, RenderBackend, RenderError, RenderStats, Resolved, RgbaImage, TextureDesc, TextureHandle, UiLayer,
+    UiTextureId, UiTexturePatch,
 };
 
 use crate::sys;
@@ -135,11 +134,7 @@ impl RenderBackend for VitaGlBackend {
     fn create_texture(&mut self, desc: &TextureDesc<'_>) -> TextureHandle {
         let id = crate::texfix::upload_gl(desc);
         let handle_idx = self.textures.len();
-        self.textures.push(Some(VitaTexture {
-            gl_id: id,
-            width: desc.width,
-            height: desc.height,
-        }));
+        self.textures.push(Some(VitaTexture { gl_id: id, width: desc.width, height: desc.height }));
         TextureHandle::from_raw(handle_idx)
     }
 
@@ -209,12 +204,7 @@ impl RenderBackend for VitaGlBackend {
         }
 
         let handle_idx = self.meshes.len();
-        self.meshes.push(Some(VitaMesh {
-            vbo,
-            ibo,
-            draws: desc.draws.clone(),
-            indices_count: desc.indices.len(),
-        }));
+        self.meshes.push(Some(VitaMesh { vbo, ibo, draws: desc.draws.clone(), indices_count: desc.indices.len() }));
         MeshHandle::from_raw(handle_idx)
     }
 
@@ -247,12 +237,7 @@ impl RenderBackend for VitaGlBackend {
 
     fn render(&mut self, frame: &FrameParams, instances: &[Instance]) -> Result<FrameStatus, RenderError> {
         unsafe {
-            sys::glClearColor(
-                frame.clear_color[0],
-                frame.clear_color[1],
-                frame.clear_color[2],
-                1.0,
-            );
+            sys::glClearColor(frame.clear_color[0], frame.clear_color[1], frame.clear_color[2], 1.0);
             sys::glClear(sys::GL_COLOR_BUFFER_BIT | sys::GL_DEPTH_BUFFER_BIT);
 
             sys::glEnable(sys::GL_DEPTH_TEST);
@@ -315,8 +300,8 @@ impl RenderBackend for VitaGlBackend {
                 // vertices' occlusion bytes; the car keeps its baked shading, except lit lamps,
                 // whose Prelit draws are unlit too.
                 sys::glColor4f(1.0, 1.0, 1.0, 1.0);
-                let full_bright = instance.emission >= 1.0
-                    || mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Prelit);
+                let full_bright =
+                    instance.emission >= 1.0 || mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Prelit);
                 if full_bright {
                     sys::glDisableClientState(sys::GL_COLOR_ARRAY);
                 } else {
@@ -329,9 +314,7 @@ impl RenderBackend for VitaGlBackend {
 
                 for draw in &mesh.draws {
                     // Texture lookup with redirection
-                    let actual_handle = draw.texture.map(|h| {
-                        self.redirects.get(&h).copied().unwrap_or(h)
-                    });
+                    let actual_handle = draw.texture.map(|h| self.redirects.get(&h).copied().unwrap_or(h));
                     let tex_id = actual_handle
                         .and_then(|h| self.textures.get(h.raw()).and_then(|t| t.as_ref()))
                         .map(|t| t.gl_id)
@@ -340,7 +323,8 @@ impl RenderBackend for VitaGlBackend {
                     sys::glEnable(sys::GL_TEXTURE_2D);
                     sys::glBindTexture(sys::GL_TEXTURE_2D, tex_id);
 
-                    if matches!(draw.blend, blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay) {
+                    if matches!(draw.blend, blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay)
+                    {
                         let mat_diff = [0.60f32, 0.65f32, 0.70f32, 0.50f32];
                         let mat_amb = [0.40f32, 0.45f32, 0.50f32, 0.50f32];
                         let mat_spec = [0.90f32, 0.90f32, 0.90f32, 1.0f32];

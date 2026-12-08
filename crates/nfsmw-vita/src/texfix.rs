@@ -59,7 +59,11 @@ pub fn upload_gl(desc: &TextureDesc<'_>) -> u32 {
             crate::sys::GL_TEXTURE_MIN_FILTER,
             if chain { crate::sys::GL_LINEAR_MIPMAP_LINEAR } else { crate::sys::GL_LINEAR },
         );
-        crate::sys::glTexParameteri(crate::sys::GL_TEXTURE_2D, crate::sys::GL_TEXTURE_MAG_FILTER, crate::sys::GL_LINEAR);
+        crate::sys::glTexParameteri(
+            crate::sys::GL_TEXTURE_2D,
+            crate::sys::GL_TEXTURE_MAG_FILTER,
+            crate::sys::GL_LINEAR,
+        );
         crate::sys::glTexParameteri(crate::sys::GL_TEXTURE_2D, crate::sys::GL_TEXTURE_WRAP_S, crate::sys::GL_REPEAT);
         crate::sys::glTexParameteri(crate::sys::GL_TEXTURE_2D, crate::sys::GL_TEXTURE_WRAP_T, crate::sys::GL_REPEAT);
 

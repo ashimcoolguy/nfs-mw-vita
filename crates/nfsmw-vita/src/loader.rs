@@ -174,7 +174,7 @@ pub fn load_car(backend: &mut dyn RenderBackend, dir: &GameDir, car_name: &str) 
 fn upload_textures(backend: &mut dyn RenderBackend, model: &CarModel) -> HashMap<u32, (TextureHandle, BlendMode)> {
     let mut out = HashMap::new();
     for tex in model.textures.values() {
-        if let Some(handle) = blackbox_scene::upload_texture(backend, tex) {
+        if let Some(handle) = crate::texfix::upload(backend, tex) {
             out.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(tex))));
         }
     }
