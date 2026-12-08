@@ -150,6 +150,7 @@ unsafe extern "C" {
     pub fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
     pub fn glClear(mask: u32);
     pub fn glViewport(x: i32, y: i32, width: i32, height: i32);
+    pub fn glGetError() -> u32;
     pub fn glEnable(cap: u32);
     pub fn glDisable(cap: u32);
     pub fn glDepthFunc(func: u32);

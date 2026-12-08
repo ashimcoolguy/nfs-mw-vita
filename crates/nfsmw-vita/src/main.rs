@@ -53,8 +53,17 @@ fn main() {
     init_vita_runtime();
 
     unsafe {
-        // Initialize vitaGL with 32 MiB RAM pool
-        vglInitExtended(0, 960, 544, 0x2000000, 0);
+        // vitaGL's pool carries the texture and mesh data; the world's compressed
+        // textures alone run over 100 MiB, so 32 MiB silently dropped uploads. Start
+        // big and step down: the pool must fit inside the app's heap budget.
+        for ram in [0xC00_0000u32, 0x800_0000, 0x200_0000] {
+            let res = vglInitExtended(0, 960, 544, ram, 0);
+            if res == 0 {
+                println!("[NFSMW-VITA] vitaGL pool {} MiB", ram >> 20);
+                break;
+            }
+            println!("[NFSMW-VITA] vitaGL pool {} MiB refused (res {res})", ram >> 20);
+        }
         glViewport(0, 0, 960, 544);
     }
 

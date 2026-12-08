@@ -105,6 +105,27 @@ fn upload_decoded(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Textur
     }))
 }
 
+/// The GL error of the last call, named, or `None` for `GL_NO_ERROR`. Uploads run in a
+/// tight startup burst, so failures are logged — a silent one leaves the texture black
+/// or garbled and nobody would know why.
+fn gl_error(context: &str, label: &str, w: i32, h: i32) -> Option<&'static str> {
+    let names = [
+        (0x0500, "GL_INVALID_ENUM"),
+        (0x0501, "GL_INVALID_VALUE"),
+        (0x0502, "GL_INVALID_OPERATION"),
+        (0x0503, "GL_STACK_OVERFLOW"),
+        (0x0504, "GL_STACK_UNDERFLOW"),
+        (0x0505, "GL_OUT_OF_MEMORY"),
+    ];
+    let code = unsafe { crate::sys::glGetError() };
+    if code == 0 {
+        return None;
+    }
+    let name = names.iter().find(|&&(c, _)| c == code).map_or("?", |&(_, n)| n);
+    println!("[NFSMW-VITA] GL {name} at {context} for {label} {w}x{h}");
+    Some(name)
+}
+
 /// Uploads `desc` to a fresh GL texture: every mip level it carries, mipmapped sampling.
 /// Compressed levels pass the exact block-grid byte size — the stored slice should
 /// already match it, and a mismatched size crashes the host driver.
@@ -178,6 +199,7 @@ pub fn upload_gl(desc: &TextureDesc<'_>) -> u32 {
             w = (w / 2).max(1);
             h = (h / 2).max(1);
         }
+        gl_error("texture upload", desc.label, desc.width as i32, desc.height as i32);
     }
     id
 }
