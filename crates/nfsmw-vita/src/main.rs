@@ -5,6 +5,7 @@ mod backend;
 mod drive;
 mod loader;
 mod sys;
+mod texfix;
 
 use std::path::Path;
 

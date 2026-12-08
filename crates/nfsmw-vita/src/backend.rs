@@ -133,74 +133,7 @@ impl RenderBackend for VitaGlBackend {
     }
 
     fn create_texture(&mut self, desc: &TextureDesc<'_>) -> TextureHandle {
-        let mut id = 0u32;
-        unsafe {
-            sys::glGenTextures(1, &mut id);
-            sys::glBindTexture(sys::GL_TEXTURE_2D, id);
-
-            sys::glTexParameteri(sys::GL_TEXTURE_2D, sys::GL_TEXTURE_MIN_FILTER, sys::GL_LINEAR);
-            sys::glTexParameteri(sys::GL_TEXTURE_2D, sys::GL_TEXTURE_MAG_FILTER, sys::GL_LINEAR);
-            sys::glTexParameteri(sys::GL_TEXTURE_2D, sys::GL_TEXTURE_WRAP_S, sys::GL_REPEAT);
-            sys::glTexParameteri(sys::GL_TEXTURE_2D, sys::GL_TEXTURE_WRAP_T, sys::GL_REPEAT);
-
-            // Upload top mip level 0 (instantaneous upload without mipchain reallocations)
-            if let Some(&mip_data) = desc.mips.first() {
-                let w = desc.width as i32;
-                let h = desc.height as i32;
-                match desc.format {
-                    PixelFormat::Bc1 => {
-                        sys::glCompressedTexImage2D(
-                            sys::GL_TEXTURE_2D,
-                            0,
-                            sys::GL_COMPRESSED_RGB_S3TC_DXT1_EXT,
-                            w,
-                            h,
-                            0,
-                            mip_data.len() as i32,
-                            mip_data.as_ptr() as *const _,
-                        );
-                    }
-                    PixelFormat::Bc2 => {
-                        sys::glCompressedTexImage2D(
-                            sys::GL_TEXTURE_2D,
-                            0,
-                            sys::GL_COMPRESSED_RGBA_S3TC_DXT3_EXT,
-                            w,
-                            h,
-                            0,
-                            mip_data.len() as i32,
-                            mip_data.as_ptr() as *const _,
-                        );
-                    }
-                    PixelFormat::Bc3 => {
-                        sys::glCompressedTexImage2D(
-                            sys::GL_TEXTURE_2D,
-                            0,
-                            sys::GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
-                            w,
-                            h,
-                            0,
-                            mip_data.len() as i32,
-                            mip_data.as_ptr() as *const _,
-                        );
-                    }
-                    PixelFormat::Rgba8 => {
-                        sys::glTexImage2D(
-                            sys::GL_TEXTURE_2D,
-                            0,
-                            sys::GL_RGBA as i32,
-                            w,
-                            h,
-                            0,
-                            sys::GL_RGBA,
-                            sys::GL_UNSIGNED_BYTE,
-                            mip_data.as_ptr() as *const _,
-                        );
-                    }
-                }
-            }
-        }
-
+        let id = crate::texfix::upload_gl(desc);
         let handle_idx = self.textures.len();
         self.textures.push(Some(VitaTexture {
             gl_id: id,
