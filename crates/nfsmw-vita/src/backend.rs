@@ -294,7 +294,7 @@ impl RenderBackend for VitaGlBackend {
                 sys::glBindBuffer(sys::GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
 
                 sys::glEnableClientState(sys::GL_VERTEX_ARRAY);
-                sys::glVertexPointer(3, sys::GL_FLOAT, stride, 0 as *const _);
+                sys::glVertexPointer(3, sys::GL_FLOAT, stride, std::ptr::null());
 
                 // The world's baked texture shading draws full-bright (emission 1) without the
                 // vertices' occlusion bytes; the car keeps its baked shading, except lit lamps,

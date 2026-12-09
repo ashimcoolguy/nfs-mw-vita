@@ -39,11 +39,11 @@ fn init_vita_runtime() {
         sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
 
         // Ensure ux0:data/nfsmw folder exists
-        sceIoMkdir(b"ux0:data\0".as_ptr(), 0o777);
-        sceIoMkdir(b"ux0:data/nfsmw\0".as_ptr(), 0o777);
+        sceIoMkdir(c"ux0:data".as_ptr().cast(), 0o777);
+        sceIoMkdir(c"ux0:data/nfsmw".as_ptr().cast(), 0o777);
 
         sceClibPrintf(
-            b"[NFSMW-VITA] Runtime initialized: 444MHz, heap=%u MiB\n\0".as_ptr(),
+            c"[NFSMW-VITA] Runtime initialized: 444MHz, heap=%u MiB\n".as_ptr().cast(),
             _newlib_heap_size_user >> 20,
         );
     }
@@ -219,11 +219,13 @@ fn main() {
 
         if let Some(state) = drive.as_mut() {
             // Left stick x: steer. The physics' positive steering is right, like the stick's.
-            let mut input = nfsmw_sim::InputState::default();
-            input.steer = (stick_x as f32 / 128.0).clamp(-1.0, 1.0);
-            input.throttle = if (pad.buttons & SCE_CTRL_CROSS) != 0 { 1.0 } else { 0.0 };
-            input.brake = if (pad.buttons & SCE_CTRL_SQUARE) != 0 { 1.0 } else { 0.0 };
-            input.handbrake = if (pad.buttons & SCE_CTRL_RTRIGGER) != 0 { 1.0 } else { 0.0 };
+            let input = nfsmw_sim::InputState {
+                steer: (stick_x as f32 / 128.0).clamp(-1.0, 1.0),
+                throttle: if (pad.buttons & SCE_CTRL_CROSS) != 0 { 1.0 } else { 0.0 },
+                brake: if (pad.buttons & SCE_CTRL_SQUARE) != 0 { 1.0 } else { 0.0 },
+                handbrake: if (pad.buttons & SCE_CTRL_RTRIGGER) != 0 { 1.0 } else { 0.0 },
+                ..nfsmw_sim::InputState::default()
+            };
             match drive_ground.as_ref() {
                 Some(ground) => state.step(&input, ground, frame_seconds),
                 None => state.step(&input, &SimGround::empty(), frame_seconds),
