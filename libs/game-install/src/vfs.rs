@@ -280,22 +280,29 @@ impl GameDir {
     }
 
     /// Names (original case) of the immediate subdirectories of `rel`, sorted. On a name
-    /// clash the highest layer's spelling is used.
+    /// clash the highest layer's spelling is used; a clash inside one layer (two spellings
+    /// of the same directory) takes the canonical one, because the layer's file iteration
+    /// order is otherwise arbitrary.
     pub fn subdirectories(&self, rel: &str) -> Vec<String> {
         let Some(prefix) = child_prefix(rel) else { return Vec::new() };
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for files in self.layers_top_down() {
+        let mut seen: HashMap<&str, (usize, String)> = HashMap::new();
+        for (layer, files) in self.layers_top_down().into_iter().enumerate() {
             for (k, real) in files {
                 let Some(rest) = k.strip_prefix(prefix.as_str()) else { continue };
                 let Some((dir_key, tail)) = rest.split_once('/') else { continue };
-                if !seen.insert(dir_key) {
-                    continue;
-                }
                 let Some(name) = dir_name(real, tail) else { continue };
-                out.push(name);
+                match seen.get(dir_key) {
+                    None => {
+                        seen.insert(dir_key, (layer, name));
+                    }
+                    Some(&(won, _)) if won == layer && name.as_str() == dir_key => {
+                        seen.insert(dir_key, (layer, name));
+                    }
+                    _ => {}
+                }
             }
         }
+        let mut out: Vec<String> = seen.into_values().map(|(_, name)| name).collect();
         out.sort_unstable_by_key(|s| s.to_ascii_lowercase());
         out
     }
