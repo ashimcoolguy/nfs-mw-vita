@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use blackbox_gfx::{
     BackendInfo, Capabilities, CaptureId, DrawRange, EffectLayer, Environment, FrameParams, FrameStatus,
@@ -13,6 +14,14 @@ use blackbox_gfx::{
 use blackbox_scene::{Aabb, Frustum};
 
 use crate::sys;
+
+/// Draw calls issued during the last `render` (the distance cull's effect shows here).
+static DRAWN: AtomicUsize = AtomicUsize::new(0);
+
+/// The last frame's draw-call count, for diagnostics logging.
+pub fn last_frame_drawn() -> usize {
+    DRAWN.load(Ordering::Relaxed)
+}
 
 #[derive(Debug)]
 struct VitaTexture {
@@ -266,6 +275,7 @@ impl RenderBackend for VitaGlBackend {
     fn set_ui_layer(&mut self, _layer: UiLayer) {}
 
     fn render(&mut self, frame: &FrameParams, instances: &[Instance]) -> Result<FrameStatus, RenderError> {
+        DRAWN.store(0, Ordering::Relaxed);
         unsafe {
             sys::glClearColor(frame.clear_color[0], frame.clear_color[1], frame.clear_color[2], 1.0);
             sys::glClear(sys::GL_COLOR_BUFFER_BIT | sys::GL_DEPTH_BUFFER_BIT);
@@ -308,7 +318,6 @@ impl RenderBackend for VitaGlBackend {
                 if crate::render_setup::culled(&instance.transform, mesh.center, mesh.radius, &frustum, eye, CULL) {
                     continue;
                 }
-
                 let modelview = frame.view * instance.transform;
                 sys::glMatrixMode(sys::GL_MODELVIEW);
                 sys::glLoadMatrixf(modelview.to_cols_array().as_ptr());
@@ -415,6 +424,7 @@ impl RenderBackend for VitaGlBackend {
                     sys::glDisable(sys::GL_LIGHTING);
 
                     let index_offset = (draw.first_index as usize * 2) as *const c_void;
+                    DRAWN.fetch_add(1, Ordering::Relaxed);
                     sys::glDrawElements(
                         sys::GL_TRIANGLES,
                         draw.index_count as i32,

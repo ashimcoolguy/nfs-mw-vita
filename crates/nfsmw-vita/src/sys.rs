@@ -138,11 +138,31 @@ pub const GL_COMPRESSED_RGB_S3TC_DXT1_EXT: u32 = 0x83F0;
 pub const GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: u32 = 0x83F2;
 pub const GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: u32 = 0x83F3;
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Mallinfo {
+    pub arena: i32,
+    pub ordblks: i32,
+    pub smblks: i32,
+    pub hblks: i32,
+    pub hblkhd: i32,
+    pub usmblks: i32,
+    pub fsmblks: i32,
+    pub uordblks: i32,
+    pub fordblks: i32,
+    pub keepcost: i32,
+}
+
 unsafe extern "C" {
     pub fn vglInit(mem_size: u32) -> i32;
     pub fn vglInitExtended(display_num: u32, width: u32, height: u32, ram_size: u32, msaa: u32) -> i32;
     pub fn vglSwapBuffers(wait_vblank: u8);
     pub fn vglEnd();
+
+    /// Free bytes in a vitaGL memory kind (`vglMemType`): 1 RAM pool, 4 newlib heap, 5 all.
+    /// Vita3K stubs this to 0; use [`mallinfo`] for the heap.
+    pub fn vglMemFree(kind: u32) -> usize;
+    pub fn mallinfo() -> Mallinfo;
 
     pub fn glColorMaterial(face: u32, mode: u32);
     pub fn glMaterialfv(face: u32, pname: u32, params: *const f32);
