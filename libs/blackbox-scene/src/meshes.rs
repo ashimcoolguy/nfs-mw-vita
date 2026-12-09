@@ -1,6 +1,8 @@
 //! Solid upload: one GPU mesh per solid, one draw range per shading group.
 
 use blackbox_gfx::{BlendMode, DrawRange, MeshDesc, MeshHandle, RenderBackend, Shading, TextureHandle, Vertex};
+use std::collections::HashMap;
+
 use blackbox_solid::{RigidPart, Solid};
 
 /// Resolves a texture name hash to an uploaded texture and how to blend it.
@@ -57,6 +59,89 @@ pub fn solid_vertices(solid: &Solid) -> &[Vertex] {
 /// Solid vertices as renderer vertices, without copying.
 fn render_vertices(vertices: &[blackbox_solid::Vertex]) -> &[Vertex] {
     bytemuck::cast_slice(vertices)
+}
+
+/// Repairs vertices whose UVs sit far beyond any texture repeat. A few world meshes
+/// carry them (a shader-projected pass the fixed-function pipeline has no equivalent
+/// of [unconfirmed]): a triangle spanning thousands of repeats smears the texture over
+/// the whole mesh (the striped skyscrapers). Each repaired vertex takes the average UV
+/// of the neighbours its triangles connect it to, which keeps the surface continuous.
+pub fn repair_world_uvs(solid: &mut Solid, limit: f32) {
+    let bad: Vec<usize> = solid
+        .vertices
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.uv[0].abs() > limit || v.uv[1].abs() > limit)
+        .map(|(i, _)| i)
+        .collect();
+    if bad.is_empty() {
+        return;
+    }
+    let mut neighbours: HashMap<usize, Vec<usize>> = HashMap::new();
+    for tri in solid.indices.as_chunks::<3>().0 {
+        for a in 0..3 {
+            for b in 0..3 {
+                if a != b {
+                    neighbours.entry(tri[a] as usize).or_default().push(tri[b] as usize);
+                }
+            }
+        }
+    }
+    // Repairs spread: a vertex whose neighbours are all bad takes their repaired
+    // values in a later pass, so a whole group of projected UVs heals from its
+    // boundary inward (the striped skyscrapers). Runs to convergence: a projected
+    // cluster can be dozens of vertices deep, and stopping early leaves stripes.
+    let mut left = bad;
+    for _ in 0..512 {
+        let mut next = Vec::new();
+        for &i in &left {
+            let Some(list) = neighbours.get(&i) else { continue };
+            let (mut u, mut v, mut n) = (0.0f32, 0.0f32, 0usize);
+            for &j in list {
+                let uv = solid.vertices[j].uv;
+                if uv[0].abs() <= limit && uv[1].abs() <= limit {
+                    u += uv[0];
+                    v += uv[1];
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                solid.vertices[i].uv = [u / n as f32, v / n as f32];
+            } else {
+                next.push(i);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        left = next;
+    }
+    // Sealed clusters: every neighbour of these vertices is bad too, so spreading
+    // never reaches them. Copy the UVs of the closest sane vertex in 3D — wrong by
+    // the texture-repeat period at worst, and far better than a smeared stripe.
+    let sane: Vec<usize> = solid
+        .vertices
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.uv[0].abs() <= limit && v.uv[1].abs() <= limit)
+        .map(|(i, _)| i)
+        .collect();
+    if sane.is_empty() {
+        return;
+    }
+    for &i in &left {
+        let p = solid.vertices[i].position;
+        let dist = |j: usize| {
+            let q = solid.vertices[j].position;
+            (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2)
+        };
+        let Some(&nearest) =
+            sane.iter().min_by(|&&a, &&b| dist(a).partial_cmp(&dist(b)).unwrap_or(std::cmp::Ordering::Equal))
+        else {
+            continue;
+        };
+        solid.vertices[i].uv = solid.vertices[nearest].uv;
+    }
 }
 
 /// The draw ranges of a solid, indexing the vertices of [`solid_vertices`]. Textures resolve through
