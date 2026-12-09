@@ -120,6 +120,7 @@ pub const GL_AMBIENT_AND_DIFFUSE: u32 = 0x1602;
 pub const GL_SHININESS: u32 = 0x1601;
 pub const GL_EMISSION: u32 = 0x1600;
 pub const GL_LIGHT_MODEL_AMBIENT: u32 = 0x0B53;
+pub const GL_LIGHT_MODEL_TWO_SIDE: u32 = 0x0B54;
 pub const GL_LIGHT0: u32 = 0x4000;
 pub const GL_POSITION: u32 = 0x1203;
 pub const GL_DIFFUSE: u32 = 0x1201;

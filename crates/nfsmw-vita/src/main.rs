@@ -5,6 +5,7 @@ mod backend;
 mod drive;
 mod loader;
 mod physics;
+mod render_setup;
 mod stream;
 mod sys;
 mod texfix;

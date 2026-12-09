@@ -254,27 +254,7 @@ impl RenderBackend for VitaGlBackend {
             };
             sys::glLoadMatrixf(proj.to_cols_array().as_ptr());
 
-            // Lighting
-            sys::glDisable(sys::GL_COLOR_MATERIAL);
-
-            // Set up lighting in view space (after applying view to MODELVIEW)
-            sys::glMatrixMode(sys::GL_MODELVIEW);
-            sys::glLoadMatrixf(frame.view.to_cols_array().as_ptr());
-
-            let global_ambient = [0.0f32, 0.0f32, 0.0f32, 1.0f32];
-            sys::glLightModelfv(sys::GL_LIGHT_MODEL_AMBIENT, global_ambient.as_ptr());
-
-            let light_pos = [-frame.light_dir.x, -frame.light_dir.y, -frame.light_dir.z, 0.0f32];
-            sys::glLightfv(sys::GL_LIGHT0, sys::GL_POSITION, light_pos.as_ptr());
-            let light_diffuse = [0.85f32, 0.85f32, 0.85f32, 1.0f32];
-            let light_ambient = [0.35f32, 0.35f32, 0.38f32, 1.0f32];
-            let light_specular = [0.50f32, 0.50f32, 0.50f32, 1.0f32];
-            sys::glLightfv(sys::GL_LIGHT0, sys::GL_DIFFUSE, light_diffuse.as_ptr());
-            sys::glLightfv(sys::GL_LIGHT0, sys::GL_AMBIENT, light_ambient.as_ptr());
-            sys::glLightfv(sys::GL_LIGHT0, sys::GL_SPECULAR, light_specular.as_ptr());
-
-            // Fog disabled to prevent runtime FFP shader recompilation stalls and preserve clear view
-            sys::glDisable(sys::GL_FOG);
+            crate::render_setup::set_up_lighting(frame);
 
             sys::glEnable(sys::GL_TEXTURE_2D);
 
