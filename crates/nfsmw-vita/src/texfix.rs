@@ -41,9 +41,13 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
         // the decoder, a raw upload swaps the paint's red and blue.
         _ => return None,
     };
-    let mut mips: Vec<&[u8]> = Vec::new();
+    // The world shader of the original multiplies the texture by 2 times the light;
+    // the fixed-function pipeline only offers texture times light, so the pictures go
+    // up with their colour blocks scaled by 2 (see blackbox-tpk::gain).
+    let mut mips: Vec<Vec<u8>> = Vec::new();
     for level in 0..t.mip_levels {
-        let Some(data) = t.mip(level) else { break };
+        let Some(mut data) = t.mip(level).map(<[u8]>::to_vec) else { break };
+        blackbox_tpk::scale_dxt_colour(t.format, &mut data, 200);
         mips.push(data);
         let w = (t.width >> level).max(1);
         let h = (t.height >> level).max(1);
@@ -61,7 +65,8 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
             mips.truncate(1);
         }
     }
-    Some(backend.create_texture(&TextureDesc { label: &t.name, width: t.width, height: t.height, format, mips }))
+    let refs: Vec<&[u8]> = mips.iter().map(|m| &m[..]).collect();
+    Some(backend.create_texture(&TextureDesc { label: &t.name, width: t.width, height: t.height, format, mips: refs }))
 }
 
 /// Punch-through and exotic formats decode to RGBA8, the alpha threshold baked into
@@ -77,6 +82,12 @@ fn upload_decoded(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Textur
             for p in rgba.as_chunks_mut::<4>().0 {
                 p[3] = if p[3] < 128 { 0 } else { 255 };
             }
+        }
+        // The same 2x the world shader applies (see upload_native).
+        for p in rgba.as_chunks_mut::<4>().0 {
+            p[0] = p[0].saturating_add(p[0]);
+            p[1] = p[1].saturating_add(p[1]);
+            p[2] = p[2].saturating_add(p[2]);
         }
         mips.push(rgba);
         let w = (t.width >> level).max(1);
