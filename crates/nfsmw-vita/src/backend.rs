@@ -10,6 +10,8 @@ use blackbox_gfx::{
     UiTextureId, UiTexturePatch,
 };
 
+use blackbox_scene::{Aabb, Frustum};
+
 use crate::sys;
 
 #[derive(Debug)]
@@ -23,6 +25,9 @@ struct VitaTexture {
 struct VitaMesh {
     vbo: u32,
     ibo: u32,
+    /// Bounds sphere of the vertex data (center, radius), for the distance cull.
+    center: [f32; 3],
+    radius: f32,
     draws: Vec<DrawRange>,
     indices_count: usize,
 }
@@ -156,6 +161,24 @@ impl RenderBackend for VitaGlBackend {
     }
 
     fn create_mesh(&mut self, desc: &MeshDesc<'_>) -> MeshHandle {
+        let mut bounds_min = [f32::MAX; 3];
+        let mut bounds_max = [f32::MIN; 3];
+        for v in desc.vertices {
+            for a in 0..3 {
+                bounds_min[a] = bounds_min[a].min(v.position[a]);
+                bounds_max[a] = bounds_max[a].max(v.position[a]);
+            }
+        }
+        let center = [
+            (bounds_min[0] + bounds_max[0]) * 0.5,
+            (bounds_min[1] + bounds_max[1]) * 0.5,
+            (bounds_min[2] + bounds_max[2]) * 0.5,
+        ];
+        let radius = 0.5
+            * ((bounds_max[0] - bounds_min[0]).powi(2)
+                + (bounds_max[1] - bounds_min[1]).powi(2)
+                + (bounds_max[2] - bounds_min[2]).powi(2))
+            .sqrt();
         let mut vbo = 0u32;
         let mut ibo = 0u32;
 
@@ -204,7 +227,14 @@ impl RenderBackend for VitaGlBackend {
         }
 
         let handle_idx = self.meshes.len();
-        self.meshes.push(Some(VitaMesh { vbo, ibo, draws: desc.draws.clone(), indices_count: desc.indices.len() }));
+        self.meshes.push(Some(VitaMesh {
+            vbo,
+            ibo,
+            center,
+            radius,
+            draws: desc.draws.clone(),
+            indices_count: desc.indices.len(),
+        }));
         MeshHandle::from_raw(handle_idx)
     }
 
@@ -253,6 +283,11 @@ impl RenderBackend for VitaGlBackend {
                 blackbox_gfx::Projection::Identity => glam::Mat4::IDENTITY,
             };
             sys::glLoadMatrixf(proj.to_cols_array().as_ptr());
+            // Frustum cull: only instances intersecting the view volume issue draw
+            // calls. The scene's planes assume depth [0, 1], whose near plane (z >= 0)
+            // is tighter than OpenGL's (z >= -w): still conservative, nothing visible
+            // is culled.
+            let frustum = Frustum::from_view_proj(&(proj * frame.view));
 
             crate::render_setup::set_up_lighting(frame);
 
@@ -260,11 +295,19 @@ impl RenderBackend for VitaGlBackend {
 
             let stride = std::mem::size_of::<blackbox_gfx::Vertex>() as i32;
 
+            // The frame's camera position, already in world (render) space. Instances
+            // past the draw distance skip their draw calls; at ten thousand of them the
+            // per-call overhead is the frame.
+            let eye = frame.camera_position;
+            const CULL: f32 = 500.0;
+
             for instance in instances {
-                let mesh_idx = instance.mesh.raw();
-                let Some(Some(mesh)) = self.meshes.get(mesh_idx) else {
+                let Some(Some(mesh)) = self.meshes.get(instance.mesh.raw()) else {
                     continue;
                 };
+                if crate::render_setup::culled(&instance.transform, mesh.center, mesh.radius, &frustum, eye, CULL) {
+                    continue;
+                }
 
                 let modelview = frame.view * instance.transform;
                 sys::glMatrixMode(sys::GL_MODELVIEW);

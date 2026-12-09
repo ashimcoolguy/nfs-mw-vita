@@ -1,7 +1,9 @@
-//! Fixed-function frame setup shared by the vitaGL backend. Split out of `backend.rs`
-//! to keep both files small.
+//! Fixed-function frame setup shared by the vitaGL backend: the lighting rig and the
+//! two-stage cull test. Split out of `backend.rs` to keep both files small.
 
 use blackbox_gfx::FrameParams;
+use blackbox_scene::{Aabb, Frustum};
+use glam::{Mat4, Vec3};
 
 use crate::sys;
 
@@ -32,4 +34,34 @@ pub fn set_up_lighting(frame: &FrameParams) {
 
         sys::glDisable(sys::GL_FOG);
     }
+}
+
+/// Whether an instance passes the two-stage cull: a bounds sphere against the draw
+/// distance, then a conservative radius box against the frustum. The mesh centre rides
+/// the instance transform, so world-space pieces (identity transform, global vertices)
+/// still test against their real position.
+pub fn culled(
+    transform: &Mat4,
+    center: [f32; 3],
+    radius: f32,
+    frustum: &Frustum,
+    eye: Vec3,
+    draw_distance: f32,
+) -> bool {
+    let c = center;
+    let tr = transform;
+    let cx = tr.x_axis.x * c[0] + tr.y_axis.x * c[1] + tr.z_axis.x * c[2] + tr.w_axis.x;
+    let cy = tr.x_axis.y * c[0] + tr.y_axis.y * c[1] + tr.z_axis.y * c[2] + tr.w_axis.y;
+    let cz = tr.x_axis.z * c[0] + tr.y_axis.z * c[1] + tr.z_axis.z * c[2] + tr.w_axis.z;
+    let reach = draw_distance + radius;
+    let dx = cx - eye.x;
+    let dy = cy - eye.y;
+    let dz = cz - eye.z;
+    if dx * dx + dy * dy + dz * dz > reach * reach {
+        return true;
+    }
+    // A radius box around the transformed centre stands in for the rotated bounds:
+    // conservative on all sides.
+    let r = radius;
+    !frustum.intersects(&Aabb::new([cx - r, cy - r, cz - r], [cx + r, cy + r, cz + r]))
 }
