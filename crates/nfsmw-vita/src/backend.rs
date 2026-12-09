@@ -350,7 +350,12 @@ impl RenderBackend for VitaGlBackend {
                             sys::glDepthMask(1);
                         }
                         blackbox_gfx::BlendMode::AlphaTest => {
-                            sys::glDisable(sys::GL_BLEND);
+                            // glAlphaTest does not survive the host's core-profile GL
+                            // through Vita3K (the punch-through alpha is baked to 0/255
+                            // at decode), so the cut-out runs on blending: a transparent
+                            // pixel contributes nothing and the background survives.
+                            sys::glEnable(sys::GL_BLEND);
+                            sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE_MINUS_SRC_ALPHA);
                             sys::glEnable(sys::GL_ALPHA_TEST);
                             sys::glAlphaFunc(sys::GL_GREATER, 0.5);
                             sys::glDepthMask(1);
