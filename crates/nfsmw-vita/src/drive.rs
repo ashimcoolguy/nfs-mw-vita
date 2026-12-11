@@ -25,7 +25,7 @@ pub fn log_giant_solid(solid: &blackbox_solid::Solid) {
     ];
     let biggest = size.iter().cloned().fold(0.0f32, f32::max);
     if biggest > 25.0 {
-        println!("[NFSMW-VITA] giant solid {}: {:.1} x {:.1} x {:.1}", solid.name, size[0], size[1], size[2]);
+        crate::log!("[NFSMW-VITA] giant solid {}: {:.1} x {:.1} x {:.1}", solid.name, size[0], size[1], size[2]);
     }
 }
 
@@ -104,7 +104,7 @@ fn upload_section(
         }
     }
     let total = data.scenery.iter().map(|s| s.instances.len()).sum::<usize>();
-    println!("[NFSMW-VITA] section: {} solids, {placed}/{total} placed, {hidden} view-hidden", data.solids.len());
+    crate::log!("[NFSMW-VITA] section: {} solids, {placed}/{total} placed, {hidden} view-hidden", data.solids.len());
 }
 
 /// The scene-side alias the tile stream calls: one tile's upload (textures it owns,

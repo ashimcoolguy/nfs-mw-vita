@@ -136,9 +136,9 @@ impl TileStream {
                         for tex in packs.into_iter().flat_map(|p| p.textures) {
                             self.pooled.insert(tex.name_hash, ());
                         }
-                        println!("[NFSMW-VITA] pool Y0: {n} hashes indexed");
+                        crate::log!("[NFSMW-VITA] pool Y0: {n} hashes indexed");
                     }
-                    Err(e) => println!("[NFSMW-VITA] pool Y0 read failed: {e:#}"),
+                    Err(e) => crate::log!("[NFSMW-VITA] pool Y0 read failed: {e:#}"),
                 }
             }
         }
@@ -179,7 +179,7 @@ impl TileStream {
                 self.library.insert(solid.name_hash, mesh);
             }
         }
-        println!("[NFSMW-VITA] library: {} of {} solids uploaded", self.library.len(), data.solids.len());
+        crate::log!("[NFSMW-VITA] library: {} of {} solids uploaded", self.library.len(), data.solids.len());
     }
 
     /// The shared section with this stream-file number (X0 is 2400, Y0 is 2500).
@@ -191,7 +191,6 @@ impl TileStream {
     pub fn resident_count(&self) -> usize {
         self.resident.len()
     }
-
     /// The total texture reference count (a leak shows as endless growth).
     pub fn ref_count(&self) -> usize {
         self.refs.values().sum()
@@ -270,7 +269,7 @@ impl TileStream {
             // Sanity: a hash a still-resident tile bakes must never die — drawing it
             // after the destroy samples a deleted GL texture (the dark slabs).
             if self.resident.values().any(|t| t.used.contains(hash)) {
-                println!("[NFSMW-VITA] BUG destroy {hash:08X} still used by a resident tile");
+                crate::log!("[NFSMW-VITA] BUG destroy {hash:08X} still used by a resident tile");
             }
             if let Some((handle, _)) = self.materials.remove(hash) {
                 // Clear any redirect keyed by the dying handle, then free it.

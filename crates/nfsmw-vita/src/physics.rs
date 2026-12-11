@@ -142,7 +142,7 @@ impl DriveState {
         // above the road down.
         let placed = car.place_on_ground(ground, spawn[0], spawn[2], spawn[1] + 3.0, yaw);
         if !placed {
-            println!("[NFSMW-VITA] ground placement failed, dropping onto the plane");
+            crate::log!("[NFSMW-VITA] ground placement failed, dropping onto the plane");
             car.place(Vec3::new(spawn[0], spawn[1] + 1.0, spawn[2]), Quat::IDENTITY);
         }
         // Which instances are the wheels: the assembly labels them by corner.

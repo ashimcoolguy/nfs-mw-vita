@@ -133,7 +133,7 @@ fn gl_error(context: &str, label: &str, w: i32, h: i32) -> Option<&'static str> 
         return None;
     }
     let name = names.iter().find(|&&(c, _)| c == code).map_or("?", |&(_, n)| n);
-    println!("[NFSMW-VITA] GL {name} at {context} for {label} {w}x{h}");
+    crate::log!("[NFSMW-VITA] GL {name} at {context} for {label} {w}x{h}");
     Some(name)
 }
 

@@ -50,10 +50,10 @@ impl TileStream {
             self.materials.insert(hash, (handle, BlendMode::Opaque));
             self.grey.insert(hash);
             greyed += 1;
-            println!("[NFSMW-VITA]   grey fallback {hash:08X}");
+            crate::log!("[NFSMW-VITA]   grey fallback {hash:08X}");
         }
         if greyed > 0 {
-            println!("[NFSMW-VITA] {greyed} textures fell back to grey (the grey block on the map)");
+            crate::log!("[NFSMW-VITA] {greyed} textures fell back to grey (the grey block on the map)");
         }
     }
 
@@ -92,7 +92,7 @@ impl TileStream {
                 }
             }
             if n > 0 {
-                println!("[NFSMW-VITA] pool Y0 uploaded {n} textures");
+                crate::log!("[NFSMW-VITA] pool Y0 uploaded {n} textures");
             }
         }
     }
@@ -115,7 +115,7 @@ impl TileStream {
                 }
             }
             if n > 0 {
-                println!("[NFSMW-VITA] {rel} uploaded {n} textures");
+                crate::log!("[NFSMW-VITA] {rel} uploaded {n} textures");
             }
         }
     }
@@ -178,7 +178,7 @@ impl TileStream {
         // hash), hashes queued during the walk keep waiting for the next one.
         self.pending.retain(|h, ()| !wanted.contains(h));
         if uploaded > 0 {
-            println!("[NFSMW-VITA] stream bun redirected {uploaded} textures");
+            crate::log!("[NFSMW-VITA] stream bun redirected {uploaded} textures");
         }
     }
 }

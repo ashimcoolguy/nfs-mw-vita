@@ -4,6 +4,7 @@
 mod backend;
 mod drive;
 mod loader;
+mod log;
 mod physics;
 mod render_setup;
 mod stream;
@@ -52,6 +53,7 @@ fn init_vita_runtime() {
 
 fn main() {
     init_vita_runtime();
+    crate::log::open();
 
     unsafe {
         // vitaGL's pool carries the texture and mesh data; the world's compressed
@@ -60,30 +62,30 @@ fn main() {
         for ram in [0xC00_0000u32, 0x800_0000, 0x200_0000] {
             let res = vglInitExtended(0, 960, 544, ram, 0);
             if res == 0 {
-                println!("[NFSMW-VITA] vitaGL pool {} MiB", ram >> 20);
+                crate::log!("[NFSMW-VITA] vitaGL pool {} MiB", ram >> 20);
                 break;
             }
-            println!("[NFSMW-VITA] vitaGL pool {} MiB refused (res {res})", ram >> 20);
+            crate::log!("[NFSMW-VITA] vitaGL pool {} MiB refused (res {res})", ram >> 20);
         }
         glViewport(0, 0, 960, 544);
     }
 
     let mut backend = VitaGlBackend::new(960, 544);
 
-    println!("[NFSMW-VITA] Searching for game data in ux0:data/nfsmw...");
+    crate::log!("[NFSMW-VITA] Searching for game data in ux0:data/nfsmw...");
     let Some(dir) = loader::find_game_data() else {
-        println!("[NFSMW-VITA] No game data in ux0:data/nfsmw, nothing to show");
+        crate::log!("[NFSMW-VITA] No game data in ux0:data/nfsmw, nothing to show");
         return;
     };
-    println!("[NFSMW-VITA] Found game data");
+    crate::log!("[NFSMW-VITA] Found game data");
 
     let model = match loader::load_car(&mut backend, &dir, "BMWM3GTRE46") {
         Ok(model) => {
-            println!("[NFSMW-VITA] Loaded car {} with {} instances", model.name, model.instances.len());
+            crate::log!("[NFSMW-VITA] Loaded car {} with {} instances", model.name, model.instances.len());
             model
         }
         Err(err) => {
-            println!("[NFSMW-VITA] Failed to load car: {err:#}");
+            crate::log!("[NFSMW-VITA] Failed to load car: {err:#}");
             return;
         }
     };
@@ -111,7 +113,7 @@ fn main() {
     let mut distance: f32 = 4.5;
     let target = Vec3::new(0.0, 0.0, 0.6);
 
-    println!("[NFSMW-VITA] Entering main render loop...");
+    crate::log!("[NFSMW-VITA] Entering main render loop...");
 
     loop {
         unsafe {
@@ -126,7 +128,7 @@ fn main() {
 
         // X enters the drive scene, START leaves it back to the garage.
         if !in_drive && (pad.buttons & SCE_CTRL_CROSS) != 0 {
-            println!("[NFSMW-VITA] Entering drive mode...");
+            crate::log!("[NFSMW-VITA] Entering drive mode...");
             match stream::TileStream::open(&mut backend, &dir, TRACK) {
                 Some(mut stream) => {
                     // The spawn point: the centre of the nearest tile to the map centre —
@@ -161,7 +163,7 @@ fn main() {
                         stream.commit(load.tile, world.len());
                         world.extend(load.instances);
                     }
-                    println!(
+                    crate::log!(
                         "[NFSMW-VITA] World: {} instances, {} tiles resident",
                         world.len(),
                         stream.resident_count()
@@ -170,7 +172,7 @@ fn main() {
                     // spawn point (the game's own placement ray), not a guess from bounds.
                     let spawn_phys = [-spawn_map_y, spawn_map_x];
                     let ground_z = sim_ground.road_y(spawn_phys[0], spawn_phys[1], 300.0).unwrap_or(145.0);
-                    println!(
+                    crate::log!(
                         "[NFSMW-VITA] Road height at spawn ({spawn_map_x:.0},{spawn_map_y:.0}) tile {}: {ground_z:.1}",
                         stream.index.sections[spawn_tile].name
                     );
@@ -184,11 +186,11 @@ fn main() {
                     let spawn = [-spawn_map_y, ground_z, spawn_map_x];
                     let state = match phys {
                         Some(phys) => {
-                            println!("[NFSMW-VITA] physics: {} kg, spawn {:?}", phys.spec.mass, spawn);
+                            crate::log!("[NFSMW-VITA] physics: {} kg, spawn {:?}", phys.spec.mass, spawn);
                             DriveState::new(&model, phys.spec, phys.walls, spawn, 0.0, &sim_ground, ground_z)
                         }
                         None => {
-                            println!("[NFSMW-VITA] physics unavailable, example car");
+                            crate::log!("[NFSMW-VITA] physics unavailable, example car");
                             let example = blackbox_vehicle::VehicleSpec::example();
                             let example_walls = nfsmw_data::car::physics::WallSpec {
                                 friction: [0.8, 0.6],
@@ -207,11 +209,11 @@ fn main() {
                     tiles = Some(stream);
                     drive = Some(state);
                 }
-                None => println!("[NFSMW-VITA] World index failed"),
+                None => crate::log!("[NFSMW-VITA] World index failed"),
             }
         }
         if in_drive && (pad.buttons & SCE_CTRL_START) != 0 {
-            println!("[NFSMW-VITA] Back to the garage");
+            crate::log!("[NFSMW-VITA] Back to the garage");
             drive = None;
             drive_ground = None;
             world_instances.clear();
@@ -342,7 +344,7 @@ fn main() {
                     let p = state.car.position();
                     let under = ground.road_y(p.x, p.z, p.y + 5.0);
                     format!(
-                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?} inst={inst} drawn={drawn} tiles={tiles} refs={refs} heap_used={heap_u}M heap_free={heap_f}M\n",
+                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?} inst={inst} drawn={drawn} tiles={tiles} refs={refs} heap_used={heap_u}M heap_free={heap_f}M",
                         p.x,
                         p.y,
                         p.z,
@@ -356,22 +358,20 @@ fn main() {
                     )
                 }
                 (Some(state), None) => format!(
-                    "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1}\n",
+                    "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1}",
                     state.car.position().x,
                     state.car.position().y,
                     state.car.position().z,
                     state.car.forward_speed()
                 ),
-                (None, _) => format!("[NFSMW-VITA] Frame {frame_count}: garage yaw={yaw:.2}\n"),
+                (None, _) => format!("[NFSMW-VITA] Frame {frame_count}: garage yaw={yaw:.2}"),
             };
-            unsafe {
-                sceClibPrintf(msg.as_ptr());
-            }
+            crate::log::line(&msg);
         }
 
         // Exit on START + SELECT
         if (pad.buttons & (SCE_CTRL_START | SCE_CTRL_SELECT)) == (SCE_CTRL_START | SCE_CTRL_SELECT) {
-            println!("[NFSMW-VITA] Exiting...");
+            crate::log!("[NFSMW-VITA] Exiting...");
             break;
         }
     }

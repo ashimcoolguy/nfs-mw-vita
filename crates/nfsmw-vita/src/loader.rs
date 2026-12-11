@@ -121,7 +121,7 @@ pub fn load_car(backend: &mut dyn RenderBackend, dir: &GameDir, car_name: &str) 
     let textures = std::mem::take(&mut model.textures);
     model.swaps = std::mem::take(&mut model.swaps).with_lamp_state(true, false, &textures);
     model.textures = textures;
-    println!(
+    crate::log!(
         "[NFSMW-VITA] Assembled {}: {} placements, {} textures, paint {}, floor {}",
         model.name,
         model.placements.len(),
@@ -165,7 +165,7 @@ pub fn load_car(backend: &mut dyn RenderBackend, dir: &GameDir, car_name: &str) 
         });
         corners.push(placement.corner);
     }
-    println!("[NFSMW-VITA] Uploaded {} placements as meshes", instances.len());
+    crate::log!("[NFSMW-VITA] Uploaded {} placements as meshes", instances.len());
 
     Ok(LoadedModel { name: model.name, instances, corners })
 }
