@@ -119,7 +119,7 @@ fn upload_decoded(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Textur
 /// The GL error of the last call, named, or `None` for `GL_NO_ERROR`. Uploads run in a
 /// tight startup burst, so failures are logged — a silent one leaves the texture black
 /// or garbled and nobody would know why.
-fn gl_error(context: &str, label: &str, w: i32, h: i32) -> Option<&'static str> {
+pub fn gl_error(context: &str, label: &str, w: i32, h: i32) -> Option<&'static str> {
     let names = [
         (0x0500, "GL_INVALID_ENUM"),
         (0x0501, "GL_INVALID_VALUE"),

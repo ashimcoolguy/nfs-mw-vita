@@ -48,6 +48,7 @@ impl TileStream {
                 mips: vec![&grey],
             });
             self.materials.insert(hash, (handle, BlendMode::Opaque));
+            self.work.1 += 1;
             self.grey.insert(hash);
             greyed += 1;
             crate::log!("[NFSMW-VITA]   grey fallback {hash:08X}");
@@ -68,6 +69,7 @@ impl TileStream {
             backend.redirect_texture(old, Some(handle));
         }
         self.materials.insert(hash, (handle, blackbox_scene::blend_mode(Some(tex))));
+        self.work.1 += 1;
         true
     }
 
@@ -171,6 +173,7 @@ impl TileStream {
             backend.redirect_texture(old, Some(handle));
             self.materials.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(&tex))));
             self.bought.insert(tex.name_hash, ());
+            self.work.2 += 1;
             self.grey.remove(&tex.name_hash);
             uploaded += 1;
         }

@@ -44,6 +44,8 @@ pub struct TileStream {
     /// hash's handle. A texture dies when the last counter drops — destroying it while
     /// any mesh still points at it leaves that mesh sampling a reused GL id.
     refs: HashMap<u32, usize>,
+    /// This frame's streaming work, attributed to a frame-time spike by `take_work`.
+    work: (usize, usize, usize),
     /// The running background walk of the stream bun: the hash snapshot it searches
     /// for, and its handle. Walks take ~0.4 s and new misses pile up meanwhile — only
     /// the snapshot's hashes are resolved on collect, the rest keep waiting.
@@ -111,6 +113,7 @@ impl TileStream {
             refs: HashMap::new(),
             bought: HashMap::new(),
             pending: HashMap::new(),
+            work: (0, 0, 0),
             bun_worker: None,
         };
         stream.load_shared(backend);
@@ -191,6 +194,13 @@ impl TileStream {
     pub fn resident_count(&self) -> usize {
         self.resident.len()
     }
+
+    /// The frame's streaming work (tiles loaded, textures uploaded, bun finds), read
+    /// and reset once per frame; a hitch log names its cause.
+    pub fn take_work(&mut self) -> (usize, usize, usize) {
+        std::mem::take(&mut self.work)
+    }
+
     /// The total texture reference count (a leak shows as endless growth).
     pub fn ref_count(&self) -> usize {
         self.refs.values().sum()
@@ -326,8 +336,10 @@ impl TileStream {
             if let Some(handle) = crate::texfix::upload_predecoded(backend, tex, pixels) {
                 owned_textures.push(tex.name_hash);
                 self.materials.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(tex))));
+                self.work.1 += 1;
             }
         }
+        self.work.0 += 1;
         self.fill_missing(backend, &wanted);
         // Every hash this tile's meshes bake takes a reference; on unload the count
         // drops and the texture dies only with the last one.
@@ -363,14 +375,18 @@ impl TileStream {
 /// would draw as the grey slab (the dark plates over roads: shadow overlays whose
 /// texture file the install simply does not carry). Dropping the group beats the plate.
 fn drop_grey_groups(solid: &mut blackbox_solid::Solid, grey: &std::collections::HashSet<u32>) {
-    let greyed: Vec<usize> = solid
+    let greyed: Vec<(usize, u32)> = solid
         .groups
         .iter()
         .enumerate()
-        .filter(|(_, g)| g.diffuse_texture(solid).is_some_and(|h| grey.contains(&h)))
-        .map(|(i, _)| i)
+        .filter_map(|(i, g)| g.diffuse_texture(solid).filter(|h| grey.contains(h)).map(|h| (i, h)))
         .collect();
-    for i in greyed.into_iter().rev() {
+    if greyed.is_empty() {
+        return;
+    }
+    let hashes: Vec<String> = greyed.iter().map(|(_, h)| format!("{h:08X}")).collect();
+    crate::log!("[NFSMW-VITA] drop grey groups {}: {} x {}", solid.name, greyed.len(), hashes.join(","));
+    for (i, _) in greyed.into_iter().rev() {
         solid.groups.remove(i);
     }
 }

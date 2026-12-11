@@ -233,6 +233,8 @@ impl RenderBackend for VitaGlBackend {
 
             sys::glBindBuffer(sys::GL_ARRAY_BUFFER, 0);
             sys::glBindBuffer(sys::GL_ELEMENT_ARRAY_BUFFER, 0);
+
+            crate::texfix::gl_error("mesh upload", desc.label, desc.vertices.len() as i32, desc.indices.len() as i32);
         }
 
         let handle_idx = self.meshes.len();

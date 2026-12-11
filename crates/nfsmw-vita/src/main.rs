@@ -19,6 +19,7 @@ use game_install::GameDir;
 use glam::Vec3;
 use nfsmw_sim::InputState;
 use physics::{DriveState, SimGround, chase_view};
+use stream::TileStream;
 use sys::*;
 
 const TRACK: &str = "L2RA";
@@ -68,6 +69,8 @@ fn main() {
             crate::log!("[NFSMW-VITA] vitaGL pool {} MiB refused (res {res})", ram >> 20);
         }
         glViewport(0, 0, 960, 544);
+        let free = |kind: u32| crate::sys::vglMemFree(kind);
+        crate::log!("[NFSMW-VITA] vgl pool free after init: ram={}M all={}M", free(1) >> 20, free(5) >> 20);
     }
 
     let mut backend = VitaGlBackend::new(960, 544);
@@ -336,6 +339,16 @@ fn main() {
         let dt_us = now_us.saturating_sub(last_us);
         last_us = now_us;
         frame_seconds = (dt_us as f32 / 1.0e6).clamp(1.0 / 240.0, 1.0 / 15.0);
+        if dt_us > 50_000 && drive.is_some() {
+            let work = tiles.as_mut().map_or((0, 0, 0), TileStream::take_work);
+            let (tiles_loaded, uploads, bun) = work;
+            crate::log!(
+                "[NFSMW-VITA] hitch {} ms: tiles+{tiles_loaded} tex+{uploads} bun+{bun} heap_free={}M vgl={}M",
+                dt_us / 1000,
+                unsafe { crate::sys::mallinfo().fordblks >> 20 },
+                unsafe { crate::sys::vglMemFree(1) >> 20 },
+            );
+        }
 
         frame_count += 1;
         if frame_count % 300 == 0 {
@@ -344,7 +357,7 @@ fn main() {
                     let p = state.car.position();
                     let under = ground.road_y(p.x, p.z, p.y + 5.0);
                     format!(
-                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?} inst={inst} drawn={drawn} tiles={tiles} refs={refs} heap_used={heap_u}M heap_free={heap_f}M",
+                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?} inst={inst} drawn={drawn} tiles={tiles} refs={refs} heap_used={heap_u}M heap_free={heap_f}M vgl={vgl}M",
                         p.x,
                         p.y,
                         p.z,
@@ -355,6 +368,7 @@ fn main() {
                         drawn = crate::backend::last_frame_drawn(),
                         heap_u = unsafe { crate::sys::mallinfo().uordblks / 1024 / 1024 },
                         heap_f = unsafe { crate::sys::mallinfo().fordblks / 1024 / 1024 },
+                        vgl = unsafe { crate::sys::vglMemFree(1) >> 20 },
                     )
                 }
                 (Some(state), None) => format!(
