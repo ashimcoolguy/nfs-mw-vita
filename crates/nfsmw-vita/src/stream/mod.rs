@@ -11,11 +11,9 @@ use nfsmw_data::world::{SectionData, WorldIndex, load_section};
 
 use crate::drive::upload_tile;
 
-/// How far from the car a tile stays loaded, metres (a tile's own radius adds to it).
-const RADIUS: f32 = 350.0;
-/// Tiles loaded or unloaded per [`TileStream::update`], so one frame carries the cost of
-/// only a few section parses and uploads.
-const BATCH: usize = 1;
+/// Tiles one streaming frame of [`TileStream::update`] loads or unloads, so a frame
+/// carries the cost of only a few section parses and uploads (the spawn passes more).
+pub(crate) const BATCH: usize = 1;
 
 mod fill;
 
@@ -200,33 +198,52 @@ impl TileStream {
         self.refs.values().sum()
     }
 
-    /// Loads up to `BATCH` not-yet-resident tiles within `RADIUS` of the render-space
-    /// point (x, y), nearest first. Returns what each new tile contributes; record where
-    /// the scene put the block with [`Self::commit`].
+    /// Loads up to `batch` not-yet-resident tiles of the player's zone set, nearest
+    /// first. Returns what each new tile contributes; record where the scene put the
+    /// block with [`Self::commit`].
+    ///
+    /// The set is the original's zone rule, not a radius: the drivable section at
+    /// (x, y), then its loading section's union of visible lists — the near tiles AND
+    /// the far (low-detail) twins that carry the distant city. A radius streams the
+    /// near detail only and leaves the vista void (the black map holes).
     ///
     /// One tile per frame: a tile is a sequential read of its section off the memory
     /// card plus parse and upload on this thread, and on hardware that is already worth
-    /// a frame-time spike. Batching several multiplies the spike into a freeze.
-    pub fn update(&mut self, backend: &mut dyn RenderBackend, x: f32, y: f32) -> Vec<TileLoad> {
-        let mut near: Vec<usize> = self
-            .index
-            .tiles()
-            .filter(|&t| !self.resident.contains_key(&t))
-            .filter(|&t| self.in_radius(t, x, y))
-            .collect();
+    /// a frame-time spike. Batching several multiplies the spike into a freeze — the
+    /// spawn passes a large batch, whose cost lands on the loading screen instead.
+    pub fn update(&mut self, backend: &mut dyn RenderBackend, x: f32, y: f32, batch: usize) -> Vec<TileLoad> {
+        let mut near: Vec<usize> =
+            self.zone_sections(x, y).into_iter().filter(|&t| !self.resident.contains_key(&t)).collect();
         near.sort_by(|&a, &b| {
             let da = self.distance_sq(a, x, y);
             let db = self.distance_sq(b, x, y);
             da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
         });
         let mut loads = Vec::new();
-        for t in near.into_iter().take(BATCH) {
+        for t in near.into_iter().take(batch) {
             if let Some(mut load) = self.load_tile(backend, t) {
                 load.tile = t;
                 loads.push(load);
             }
         }
         loads
+    }
+
+    /// The zone's spatial sections to keep loaded: the drivable section at (x, y) and
+    /// its loading section's union of visible lists, mapped to streaming indices (a
+    /// listed number with no index entry skips). With no zone under the point the
+    /// resident set stands — nothing to load and nothing to unload.
+    fn zone_sections(&self, x: f32, y: f32) -> Vec<usize> {
+        let Some(zone) = self.index.visible.drivable_at([x, y]) else {
+            return self.resident.keys().copied().collect();
+        };
+        self.index
+            .visible
+            .sections_to_load(zone.section)
+            .iter()
+            .filter_map(|&number| self.index.by_number(number))
+            .filter(|&t| self.index.sections[t].is_spatial())
+            .collect()
     }
 
     /// Records where the scene stored tile `t`'s block (its instance range in the world
@@ -247,18 +264,19 @@ impl TileStream {
         }
     }
 
-    /// Unloads the farthest resident tile beyond the radius, if there is one — one per
-    /// call, so the scene's block bases stay consistent across a drain (they shift by the
-    /// removed lengths). The scene drops the tile's collision packs and ground
-    /// triangles; the GPU resources go here.
-    pub fn unload_far(&mut self, backend: &mut dyn RenderBackend, x: f32, y: f32) -> Option<TileUnload> {
-        let mut far: Vec<usize> = self.resident.keys().copied().filter(|&t| !self.in_radius(t, x, y)).collect();
-        far.sort_by(|&a, &b| {
+    /// Unloads the farthest resident tile the zone set no longer wants, if there is one
+    /// — one per call, so the scene's block bases stay consistent across a drain (they
+    /// shift by the removed lengths). The scene drops the tile's collision packs and
+    /// ground triangles; the GPU resources go here.
+    pub fn unload_stale(&mut self, backend: &mut dyn RenderBackend, x: f32, y: f32) -> Option<TileUnload> {
+        let wanted: std::collections::HashSet<usize> = self.zone_sections(x, y).into_iter().collect();
+        let mut stale: Vec<usize> = self.resident.keys().copied().filter(|&t| !wanted.contains(&t)).collect();
+        stale.sort_by(|&a, &b| {
             let da = self.distance_sq(a, x, y);
             let db = self.distance_sq(b, x, y);
             db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let t = *far.first()?;
+        let t = *stale.first()?;
         let tile = self.resident.remove(&t)?;
         for handle in &tile.meshes {
             backend.destroy_mesh(*handle);
@@ -292,12 +310,7 @@ impl TileStream {
         })
     }
 
-    /// Whether the tile stays loaded for a car at (x, y).
-    fn in_radius(&self, t: usize, x: f32, y: f32) -> bool {
-        self.distance_sq(t, x, y).sqrt() <= RADIUS + self.index.sections[t].radius
-    }
-
-    /// Squared distance from the tile centre to (x, y).
+    /// Squared distance from the tile centre to (x, y), for the nearest-first order.
     fn distance_sq(&self, t: usize, x: f32, y: f32) -> f32 {
         let c = self.index.sections[t].center;
         (c[0] - x).powi(2) + (c[1] - y).powi(2)

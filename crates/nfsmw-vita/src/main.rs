@@ -151,7 +151,7 @@ fn main() {
                         }
                         best
                     };
-                    let spawn_updates = stream.update(&mut backend, spawn_map_x, spawn_map_y);
+                    let spawn_updates = stream.update(&mut backend, spawn_map_x, spawn_map_y, usize::MAX);
                     let mut sim_ground = SimGround {
                         collision: blackbox_collision::CollisionWorld::new(stream.index.collision_grid.clone()),
                         surfaces: nfsmw_data::car::physics::SurfaceTable::default(),
@@ -276,7 +276,7 @@ fn main() {
             // Physics space back to the world map: (x, y, z) -> (z, -x) on the map plane.
             let (map_x, map_y) = (p.z, -p.x);
             stream.poll_bun(&mut backend);
-            for load in stream.update(&mut backend, map_x, map_y) {
+            for load in stream.update(&mut backend, map_x, map_y, crate::stream::BATCH) {
                 for pack in load.packs {
                     ground.collision.insert(pack);
                 }
@@ -287,7 +287,7 @@ fn main() {
                 }
                 world_instances.extend(batch);
             }
-            if let Some(unload) = stream.unload_far(&mut backend, map_x, map_y) {
+            if let Some(unload) = stream.unload_stale(&mut backend, map_x, map_y) {
                 // Every pack the tile carried goes — a leftover one stays behind as a
                 // wall nobody sees.
                 for section in &unload.sections {
