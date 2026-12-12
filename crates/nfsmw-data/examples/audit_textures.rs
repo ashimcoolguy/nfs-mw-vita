@@ -212,6 +212,6 @@ fn audit_sections(
     for (hash, solid, tex, path, frac) in terrain_offenders.iter().take(40) {
         println!("  {hash:08X} {frac:.0}% {} -> {tex} [{path}]", solid);
     }
-    let mut unique: std::collections::HashSet<u32> = terrain_offenders.iter().map(|o| o.0).collect();
+    let unique: std::collections::HashSet<u32> = terrain_offenders.iter().map(|o| o.0).collect();
     println!("  ({} groups total, {} distinct textures)", terrain_offenders.len(), unique.len());
 }
