@@ -27,6 +27,9 @@ pub struct TileStream {
     grey: std::collections::HashSet<u32>,
     /// The X0 library's meshes (shared by every tile's scenery; they outlive the tiles).
     library: HashMap<u32, MeshHandle>,
+    /// The Z0 scenery's instances (the sky domes and the airliner): placed once on the
+    /// library meshes, they outlive the tiles like the library itself.
+    pub shared_instances: Vec<Instance>,
     /// The resident tiles, keyed by section index.
     resident: HashMap<usize, Tile>,
     /// The global bundles' bytes (GLOBALB.BUN, InGameA.bun), read once. Re-reading them
@@ -110,6 +113,7 @@ impl TileStream {
             materials: HashMap::new(),
             grey: std::collections::HashSet::new(),
             library: HashMap::new(),
+            shared_instances: Vec::new(),
             resident: HashMap::new(),
             bundle_cache: HashMap::new(),
             refs: HashMap::new(),
@@ -175,6 +179,19 @@ impl TileStream {
             }
         }
         crate::log!("[NFSMW-VITA] library: {} of {} solids uploaded", self.library.len(), data.solids.len());
+
+        // Z0 (the sky domes and the airliner): scenery only, always loaded by the
+        // original outside the zone lists. Its instances place on the X0 library's
+        // meshes (SKYDOME_XENON lives there); without it the sky is the clear colour.
+        let Some(z0) = self.section_by_number(2600) else { return };
+        let Ok(mut file) = std::fs::File::open(self.dir.root().join(&self.index.stream_file)) else { return };
+        let Ok(data) = load_section(&mut file, z0, &self.index.sections[z0]) else { return };
+        let empty = HashMap::new();
+        let (placed, hidden) = crate::drive::place_scenery(&data, &empty, &self.library, &mut self.shared_instances);
+        crate::log!(
+            "[NFSMW-VITA] sky: {placed} placed, {hidden} view-hidden of {}",
+            data.scenery.iter().map(|s| s.instances.len()).sum::<usize>()
+        );
     }
 
     /// The shared section with this stream-file number (X0 is 2400, Y0 is 2500).

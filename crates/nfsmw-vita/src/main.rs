@@ -157,6 +157,10 @@ fn main() {
                         surfaces: nfsmw_data::car::physics::SurfaceTable::default(),
                     };
                     let mut world: Vec<blackbox_gfx::Instance> = Vec::new();
+                    // The sky and its fellows sit at the head of the world list: they
+                    // outlive every tile the way the library does, so no unload drain
+                    // ever crosses them.
+                    world.append(&mut stream.shared_instances);
                     for load in spawn_updates {
                         // The packs go in with `insert`: the grid already indexes the
                         // install's sections (the game streams them the same way).

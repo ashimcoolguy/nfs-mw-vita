@@ -38,6 +38,45 @@ pub fn drawn(solid: &blackbox_solid::Solid) -> bool {
     !solid.name.starts_with("PAN_") && !solid.name.starts_with("PANORAMA") && !solid.name.starts_with("SHADOW_")
 }
 
+/// Places a section's scenery instances on the library (and the section's own) meshes:
+/// the player-view instances only, each with its authored matrix. The exclude bits hide
+/// the variant copies stacked on one spot (three minivans share a position; the bits
+/// pick the one this view shows).
+pub fn place_scenery(
+    data: &SectionData,
+    own: &HashMap<u32, MeshHandle>,
+    library: &HashMap<u32, MeshHandle>,
+    instances: &mut Vec<Instance>,
+) -> (usize, usize) {
+    let rules = &blackbox_scenery::layout::MOST_WANTED.visibility;
+    let mut placed = 0usize;
+    let mut hidden = 0usize;
+    for scenery in &data.scenery {
+        for inst in &scenery.instances {
+            if !inst.visible_in(rules.player_view, rules) {
+                hidden += 1;
+                continue;
+            }
+            let Some(info) = scenery.info_of(inst) else { continue };
+            let Some(&key) = info.solid_keys.first() else { continue };
+            let Some(&mesh) = own.get(&key).or_else(|| library.get(&key)) else { continue };
+            instances.push(Instance {
+                mesh,
+                transform: Mat4::from_cols_array_2d(&inst.matrix_columns()),
+                key: InstanceKey::TRANSIENT,
+                shadow: Default::default(),
+                emission: 0.0,
+                environment_occlusion: 0.0,
+                forward_speed: 0.0,
+                owner_key: InstanceKey::TRANSIENT,
+                flip_winding: false,
+            });
+            placed += 1;
+        }
+    }
+    (placed, hidden)
+}
+
 /// Uploads one tile's textures and solids, then places its scenery instances. The tile's
 /// own solid meshes go into `meshes` (their handles, for the stream's unload).
 fn upload_section(
@@ -75,34 +114,8 @@ fn upload_section(
         }
     }
     // Every scenery instance the player view draws: its highest-detail solid with its
-    // authored matrix. The exclude bits hide the variant copies stacked on one spot
-    // (three minivans share a position; the bits pick the one this view shows).
-    let rules = &blackbox_scenery::layout::MOST_WANTED.visibility;
-    let mut placed = 0usize;
-    let mut hidden = 0usize;
-    for scenery in &data.scenery {
-        for inst in &scenery.instances {
-            if !inst.visible_in(rules.player_view, rules) {
-                hidden += 1;
-                continue;
-            }
-            let Some(info) = scenery.info_of(inst) else { continue };
-            let Some(&key) = info.solid_keys.first() else { continue };
-            let Some(&mesh) = own.get(&key).or_else(|| library.get(&key)) else { continue };
-            instances.push(Instance {
-                mesh,
-                transform: Mat4::from_cols_array_2d(&inst.matrix_columns()),
-                key: InstanceKey::TRANSIENT,
-                shadow: Default::default(),
-                emission: 0.0,
-                environment_occlusion: 0.0,
-                forward_speed: 0.0,
-                owner_key: InstanceKey::TRANSIENT,
-                flip_winding: false,
-            });
-            placed += 1;
-        }
-    }
+    // authored matrix, on the section's own meshes or the shared library.
+    let (placed, hidden) = place_scenery(data, &own, library, instances);
     let total = data.scenery.iter().map(|s| s.instances.len()).sum::<usize>();
     crate::log!("[NFSMW-VITA] section: {} solids, {placed}/{total} placed, {hidden} view-hidden", data.solids.len());
 }
