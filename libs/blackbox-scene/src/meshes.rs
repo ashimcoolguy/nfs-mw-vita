@@ -236,6 +236,49 @@ pub fn upload_solid(
     }))
 }
 
+/// Upload a solid with the pivot transform it carries (`Solid::transform`, row-major,
+/// applied as `v × M`) baked into its vertices, so an identity placement draws it where
+/// it was authored. Solids whose vertices already sit in world space carry the identity
+/// and take the plain [`upload_solid`] path.
+pub fn upload_solid_placed(
+    backend: &mut dyn RenderBackend,
+    solid: &Solid,
+    materials: &impl MaterialLookup,
+    shading: Shading,
+) -> Option<MeshHandle> {
+    let identity = solid.transform == [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    if identity {
+        return upload_solid(backend, solid, materials, shading);
+    }
+    if solid.vertices.is_empty() || solid.indices.is_empty() {
+        return None;
+    }
+    let t = &solid.transform;
+    let mut placed: Vec<Vertex> = solid_vertices(solid).to_vec();
+    for v in &mut placed {
+        let (p, n) = (v.position, v.normal);
+        v.position = [
+            p[0] * t[0] + p[1] * t[4] + p[2] * t[8] + t[12],
+            p[0] * t[1] + p[1] * t[5] + p[2] * t[9] + t[13],
+            p[0] * t[2] + p[1] * t[6] + p[2] * t[10] + t[14],
+        ];
+        v.normal = [
+            n[0] * t[0] + n[1] * t[4] + n[2] * t[8],
+            n[0] * t[1] + n[1] * t[5] + n[2] * t[9],
+            n[0] * t[2] + n[1] * t[6] + n[2] * t[10],
+        ];
+    }
+    let draws = solid_mesh(solid, materials, shading);
+    Some(backend.create_mesh(&MeshDesc {
+        label: &solid.name,
+        vertices: &placed,
+        secondary_uvs: solid.secondary_uvs.as_deref(),
+        tangents: solid.tangents.as_deref(),
+        indices: &solid.indices,
+        draws,
+    }))
+}
+
 /// Upload one rigid part of a skinned solid (see `blackbox_solid::rigid_split`): its own vertices and triangles, drawn
 /// with the textures and shading of the groups its triangles came from. The part's indices are its own, so a part whose
 /// vertices do not fit 16-bit indices is not drawn (`None`), as are parts without triangles.

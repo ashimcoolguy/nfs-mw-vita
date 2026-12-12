@@ -1,6 +1,6 @@
 //! The driving scene: the assembled car on the streamed world, the toy sim driving it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
 use blackbox_gfx::{BlendMode, Instance, InstanceKey, MeshHandle, RenderBackend, Shading, TextureHandle};
@@ -88,6 +88,19 @@ fn upload_section(
     meshes: &mut Vec<MeshHandle>,
 ) {
     let lookup = |hash: u32| materials.get(&hash).copied();
+    // The scenery-managed templates: solids that any info with an instance places. The
+    // instances draw them at their authored matrices; a direct identity copy would sit
+    // at the template's local coordinates instead — the pile of folded geometry at the
+    // map origin (whole towers drawn around (0, 0), folded roads over the live ones).
+    let mut managed: HashSet<u32> = HashSet::new();
+    for scenery in &data.scenery {
+        if scenery.instances.is_empty() {
+            continue;
+        }
+        for info in &scenery.infos {
+            managed.extend(info.solid_keys.iter().copied());
+        }
+    }
     // Road and terrain pieces are authored in world space (their vertices already carry the
     // global coordinates, transform identity); scenery instances bring their own matrices.
     // Upload each solid once: it may serve both as a placed piece and as a scenery mesh.
@@ -96,19 +109,37 @@ fn upload_section(
         if !drawn(solid) {
             continue;
         }
-        log_giant_solid(solid);
-        if let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) {
-            instances.push(Instance {
-                mesh,
-                transform: Mat4::IDENTITY,
-                key: InstanceKey::TRANSIENT,
-                shadow: Default::default(),
-                emission: 0.0,
-                environment_occlusion: 0.0,
-                forward_speed: 0.0,
-                owner_key: InstanceKey::TRANSIENT,
-                flip_winding: false,
-            });
+        let placed_by_scenery = managed.contains(&solid.name_hash);
+        if !placed_by_scenery {
+            // Reflection probe volumes are capture-only geometry in the original; the
+            // drive view never draws them.
+            if solid.name.starts_with("RFL_") {
+                continue;
+            }
+            log_giant_solid(solid);
+        }
+        // A template keeps its local vertices (the instance matrix completes the
+        // placement); a directly drawn solid bakes its pivot, so the mesh — and with it
+        // the culling bounds — lands where the authors put it.
+        let upload = if placed_by_scenery {
+            blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit)
+        } else {
+            blackbox_scene::upload_solid_placed(backend, solid, &lookup, Shading::Lit)
+        };
+        if let Some(mesh) = upload {
+            if !placed_by_scenery {
+                instances.push(Instance {
+                    mesh,
+                    transform: Mat4::IDENTITY,
+                    key: InstanceKey::TRANSIENT,
+                    shadow: Default::default(),
+                    emission: 0.0,
+                    environment_occlusion: 0.0,
+                    forward_speed: 0.0,
+                    owner_key: InstanceKey::TRANSIENT,
+                    flip_winding: false,
+                });
+            }
             own.insert(solid.name_hash, mesh);
             meshes.push(mesh);
         }
