@@ -361,9 +361,12 @@ impl RenderBackend for VitaGlBackend {
 
             // The frame's camera position, already in world (render) space. Instances
             // past the draw distance skip their draw calls; at ten thousand of them the
-            // per-call overhead is the frame.
+            // per-call overhead is the frame. The zone set carries the far sections'
+            // vista (the original streams it), so the distance must reach the
+            // projection's far plane, not a few hundred metres: a short cull is the
+            // black band between the streamed near ground and the far impostors.
             let eye = frame.camera_position;
-            const CULL: f32 = 500.0;
+            const CULL: f32 = 2000.0;
 
             for instance in instances {
                 let Some(Some(mesh)) = self.meshes.get(instance.mesh.raw()) else {
