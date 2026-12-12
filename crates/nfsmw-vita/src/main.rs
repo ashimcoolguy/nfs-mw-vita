@@ -302,7 +302,10 @@ fn main() {
                 }
                 world_instances.extend(batch);
             }
-            if let Some(unload) = stream.unload_stale(&mut backend, map_x, map_y) {
+            // Under memory pressure the hysteresis margin goes: unload anything
+            // stale so streaming can keep up with the budget.
+            let pressure = unsafe { crate::sys::mallinfo().fordblks } < 32 * 1024 * 1024;
+            if let Some(unload) = stream.unload_stale(&mut backend, map_x, map_y, pressure) {
                 // Every pack the tile carried goes — a leftover one stays behind as a
                 // wall nobody sees.
                 for section in &unload.sections {

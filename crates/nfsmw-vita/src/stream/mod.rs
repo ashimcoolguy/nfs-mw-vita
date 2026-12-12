@@ -285,9 +285,35 @@ impl TileStream {
     /// — one per call, so the scene's block bases stay consistent across a drain (they
     /// shift by the removed lengths). The scene drops the tile's collision packs and
     /// ground triangles; the GPU resources go here.
-    pub fn unload_stale(&mut self, backend: &mut dyn RenderBackend, x: f32, y: f32) -> Option<TileUnload> {
-        let wanted: std::collections::HashSet<usize> = self.zone_sections(x, y).into_iter().collect();
-        let mut stale: Vec<usize> = self.resident.keys().copied().filter(|&t| !wanted.contains(&t)).collect();
+    /// Unloads the farthest resident tile the current zone no longer wants. A tile
+    /// just outside the wanted list is usually still on screen — the draw cull
+    /// reaches well past the streaming radius — so with `pressure` unset a tile only
+    /// becomes unloadable once it sits a fixed 250 m past the wanted radius (a
+    /// proportional margin never fired: the lists already reach two kilometres, and
+    /// the resident set grew until the GL pool gave out). Memory pressure — or a
+    /// resident set over the hard cap — unloads anything stale.
+    pub fn unload_stale(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        x: f32,
+        y: f32,
+        pressure: bool,
+    ) -> Option<TileUnload> {
+        /// Resident tiles beyond which the hysteresis margin drops: each tile holds
+        /// meshes and textures in the GL pool, and the pool has no headroom for an
+        /// unbounded drive.
+        const MAX_RESIDENT: usize = 90;
+        let wanted_list = self.zone_sections(x, y);
+        let wanted: std::collections::HashSet<usize> = wanted_list.iter().copied().collect();
+        let max_wanted = wanted_list.iter().map(|&t| self.distance_sq(t, x, y)).fold(0.0f32, f32::max).sqrt();
+        let pressure = pressure || self.resident.len() > MAX_RESIDENT;
+        let keep_sq = if pressure { 0.0 } else { (max_wanted + 250.0) * (max_wanted + 250.0) };
+        let mut stale: Vec<usize> = self
+            .resident
+            .keys()
+            .copied()
+            .filter(|&t| !wanted.contains(&t) && self.distance_sq(t, x, y) > keep_sq)
+            .collect();
         stale.sort_by(|&a, &b| {
             let da = self.distance_sq(a, x, y);
             let db = self.distance_sq(b, x, y);
