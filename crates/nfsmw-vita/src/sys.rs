@@ -4,8 +4,13 @@
 use core::ffi::c_void;
 
 // Vita runtime exported memory symbols
+//
+// The heap is the budget the GL pool does not touch: the drive needs ~64 MiB of
+// app data (index, bundles, physics, the library upload spike), and whatever the
+// heap does not claim turns into vitaGL's pool. The 192 MiB heap left the pool
+// nothing (see the init below) and the device ran out of memory mid-drive.
 #[unsafe(no_mangle)]
-pub static _newlib_heap_size_user: u32 = 192 * 1024 * 1024;
+pub static _newlib_heap_size_user: u32 = 128 * 1024 * 1024;
 #[unsafe(no_mangle)]
 pub static sceLibcHeapSize: u32 = 4 * 1024 * 1024;
 #[unsafe(no_mangle)]
@@ -26,6 +31,10 @@ unsafe extern "C" {
 }
 
 // SceCtrl
+/// `SceGxm` multisampling for the vitaGL init: 0 is 4x, 1 none, 2 2x — the
+/// opposite of what the names suggest. 4x quadruples the framebuffer cost.
+pub const SCE_GXM_MULTISAMPLE_NONE: u32 = 1;
+
 #[repr(C)]
 #[derive(Default, Copy, Clone, Debug)]
 pub struct SceCtrlData {
@@ -155,12 +164,15 @@ pub struct Mallinfo {
 
 unsafe extern "C" {
     pub fn vglInit(mem_size: u32) -> i32;
-    pub fn vglInitExtended(display_num: u32, width: u32, height: u32, ram_size: u32, msaa: u32) -> i32;
+    pub fn vglInitExtended(display_num: u32, width: u32, height: u32, ram_threshold: u32, msaa: u32) -> i32;
+    /// The temporary-data circular pool carved from the RAM pool at init; must be
+    /// called before `vglInit*` (default 32 MiB, far more than the VBO draw path needs).
+    pub fn vglSetCircularPoolSize(size: u32);
     pub fn vglSwapBuffers(wait_vblank: u8);
     pub fn vglEnd();
 
-    /// Free bytes in a vitaGL memory kind (`vglMemType`): 1 RAM pool, 4 newlib heap, 5 all.
-    /// Vita3K stubs this to 0; use [`mallinfo`] for the heap.
+    /// Free bytes in a vitaGL memory kind (`vglMemType`): 0 CDRAM/VRAM, 1 RAM pool,
+    /// 4 newlib heap, 5 all. Vita3K stubs this to 0; use [`mallinfo`] for the heap.
     pub fn vglMemFree(kind: u32) -> usize;
     pub fn mallinfo() -> Mallinfo;
 

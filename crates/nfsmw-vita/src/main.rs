@@ -57,20 +57,31 @@ fn main() {
     crate::log::open();
 
     unsafe {
-        // vitaGL's pool carries the texture and mesh data; the world's compressed
-        // textures alone run over 100 MiB, so 32 MiB silently dropped uploads. Start
-        // big and step down: the pool must fit inside the app's heap budget.
-        for ram in [0xC00_0000u32, 0x800_0000, 0x200_0000] {
-            let res = vglInitExtended(0, 960, 544, ram, 0);
+        // vglInitExtended's last size argument is the memory to LEAVE for the app
+        // (the threshold), not the pool size: the RAM pool becomes the free RAM at
+        // init minus the threshold. The 192 MiB heap left ~60 MiB free, so the old
+        // "192 MiB pool" request sized the pool at free−192M = zero and every
+        // texture and VBO fell back into the app heap — the device ran out of
+        // memory mid-drive and the streamed world went black. A 128 MiB heap and a
+        // 24 MiB threshold give the pool what remains (~100 MiB on device) for
+        // textures and meshes. Without MSAA the framebuffers cost a third of the
+        // 4x memory.
+        for threshold in [24 * 1024 * 1024, 48 * 1024 * 1024] {
+            let res = vglInitExtended(0, 960, 544, threshold, SCE_GXM_MULTISAMPLE_NONE);
             if res == 0 {
-                crate::log!("[NFSMW-VITA] vitaGL pool {} MiB", ram >> 20);
+                crate::log!("[NFSMW-VITA] vitaGL init: heap 128M, threshold {}M, no MSAA", threshold >> 20);
                 break;
             }
-            crate::log!("[NFSMW-VITA] vitaGL pool {} MiB refused (res {res})", ram >> 20);
+            crate::log!("[NFSMW-VITA] vitaGL init refused at threshold {}M (res {res})", threshold >> 20);
         }
         glViewport(0, 0, 960, 544);
         let free = |kind: u32| crate::sys::vglMemFree(kind);
-        crate::log!("[NFSMW-VITA] vgl pool free after init: ram={}M all={}M", free(1) >> 20, free(5) >> 20);
+        crate::log!(
+            "[NFSMW-VITA] vgl pool free after init: vram={}M ram={}M ext={}M",
+            free(0) >> 20,
+            free(1) >> 20,
+            free(4) >> 20
+        );
     }
 
     let mut backend = VitaGlBackend::new(960, 544);
