@@ -49,6 +49,10 @@ impl TileStream {
                 format: blackbox_gfx::PixelFormat::Rgba8,
                 mips: vec![&grey],
             });
+            // Hidden, not dropped: the meshes bake the handle, draw nothing while it is
+            // the stand-in, and pop in the moment the walk redirects it to the real
+            // texture. A stand-in no source ever resolves stays invisible.
+            backend.hide_texture(handle, true);
             self.materials.insert(hash, (handle, BlendMode::Opaque));
             self.work.1 += 1;
             self.grey.insert(hash);
@@ -67,10 +71,14 @@ impl TileStream {
         let Some(handle) = crate::texfix::upload(backend, tex) else {
             return false;
         };
+        let blend = blackbox_scene::blend_mode(Some(tex));
+        // The real texture's alpha behaviour drives the draw even for meshes already
+        // baked against the grey stand-in's `Opaque` (shadow decals, cut-out foliage).
+        backend.set_texture_blend(handle, blend);
         if let Some((old, _)) = self.materials.get(&hash).copied().filter(|&(old, _)| old != handle) {
             backend.redirect_texture(old, Some(handle));
         }
-        self.materials.insert(hash, (handle, blackbox_scene::blend_mode(Some(tex))));
+        self.materials.insert(hash, (handle, blend));
         self.work.1 += 1;
         true
     }
@@ -157,8 +165,12 @@ impl TileStream {
             let Some(handle) = crate::texfix::upload(backend, &tex) else {
                 continue;
             };
+            let blend = blackbox_scene::blend_mode(Some(&tex));
+            // The real texture's alpha behaviour drives the draw even for meshes baked
+            // against the grey stand-in's `Opaque` (cut-out foliage), as insert_material.
+            backend.set_texture_blend(handle, blend);
             backend.redirect_texture(old, Some(handle));
-            self.materials.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(&tex))));
+            self.materials.insert(tex.name_hash, (handle, blend));
             self.bought.insert(tex.name_hash, ());
             self.work.2 += 1;
             self.grey.remove(&tex.name_hash);
