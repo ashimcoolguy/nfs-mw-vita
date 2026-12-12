@@ -42,6 +42,7 @@ toml.workspace = true
 [dev-dependencies]
 blackbox-anim.workspace = true
 blackbox-race.workspace = true
+game-install.workspace = true
 
 [lints]
 workspace = true

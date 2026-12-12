@@ -52,6 +52,7 @@
 !/crates/*/src/**/*.wgsl
 !/crates/*/tests/**/*.rs
 !/crates/nfsmw-data/examples/physics_profiles.rs
+!/crates/nfsmw-data/examples/audit_textures.rs
 # The Vita port's packaging assets: placeholder LiveArea art and its layout (no game textures).
 !/crates/nfsmw-vita/build.rs
 !/crates/nfsmw-vita/assets/sce_sys/*.png
