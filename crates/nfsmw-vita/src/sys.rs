@@ -174,6 +174,9 @@ unsafe extern "C" {
     /// Free bytes in a vitaGL memory kind (`vglMemType`): 0 CDRAM/VRAM, 1 RAM pool,
     /// 4 newlib heap, 5 all. Vita3K stubs this to 0; use [`mallinfo`] for the heap.
     pub fn vglMemFree(kind: u32) -> usize;
+    /// Total bytes of a vitaGL memory kind: the companion to `vglMemFree`, whose
+    /// mspace stats held steady while pools filled on device.
+    pub fn vglMemTotal(kind: u32) -> usize;
     pub fn mallinfo() -> Mallinfo;
 
     pub fn glColorMaterial(face: u32, mode: u32);

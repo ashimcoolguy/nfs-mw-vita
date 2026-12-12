@@ -123,13 +123,19 @@ impl TileStream {
         let path = self.dir.root().join("TRACKS/STREAML2RA.BUN");
         let search = wanted.clone();
         let worker = std::thread::spawn(move || {
+            crate::log!("[NFSMW-VITA] bun walk: scanning STREAML2RA.BUN for {} hashes", search.len());
+            let started = std::time::Instant::now();
             let Ok(mut file) = std::fs::File::open(path) else {
+                crate::log!("[NFSMW-VITA] bun walk: STREAML2RA.BUN failed to open");
                 return Vec::new();
             };
             let Ok(packs) = blackbox_tpk::read_texture_packs_ranged(&mut file, |h| search.contains(&h)) else {
+                crate::log!("[NFSMW-VITA] bun walk failed after {} ms", started.elapsed().as_millis());
                 return Vec::new();
             };
-            packs.into_iter().flat_map(|p| p.textures).collect()
+            let found: Vec<_> = packs.into_iter().flat_map(|p| p.textures).collect();
+            crate::log!("[NFSMW-VITA] bun walk: {} textures in {} ms", found.len(), started.elapsed().as_millis());
+            found
         });
         self.bun_worker = Some((wanted, worker));
     }

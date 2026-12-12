@@ -13,7 +13,9 @@ use crate::drive::upload_tile;
 
 /// Tiles one streaming frame of [`TileStream::update`] loads or unloads, so a frame
 /// carries the cost of only a few section parses and uploads (the spawn passes more).
-pub(crate) const BATCH: usize = 1;
+/// Per-frame cap on tile loads — the time budget inside `update` is the real limiter;
+/// this only guards against a pathological zone list loading dozens of quick tiles.
+pub(crate) const BATCH: usize = 6;
 
 mod fill;
 
@@ -224,11 +226,22 @@ impl TileStream {
     /// the far (low-detail) twins that carry the distant city. A radius streams the
     /// near detail only and leaves the vista void (the black map holes).
     ///
-    /// One tile per frame: a tile is a sequential read of its section off the memory
-    /// card plus parse and upload on this thread, and on hardware that is already worth
-    /// a frame-time spike. Batching several multiplies the spike into a freeze — the
-    /// spawn passes a large batch, whose cost lands on the loading screen instead.
-    pub fn update(&mut self, backend: &mut dyn RenderBackend, x: f32, y: f32, batch: usize) -> Vec<TileLoad> {
+    /// Loads the not-yet-resident tiles nearest to (x, y): at most `batch` of them,
+    /// and never loading past `deadline` (checked between tiles; the first wanted
+    /// tile always loads, so the deadline bounds the frame's hitch, not the work).
+    /// On hardware a tile is a card read plus parse and upload on this thread —
+    /// several hundred milliseconds — so a fixed tile count either froze the frame
+    /// (many tiles) or let the world fall behind a fast drive (one tile). The
+    /// deadline fills the frame's spare time instead: quick tiles batch up, slow
+    /// ones stand alone.
+    pub fn update(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        x: f32,
+        y: f32,
+        batch: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Vec<TileLoad> {
         let mut near: Vec<usize> =
             self.zone_sections(x, y).into_iter().filter(|&t| !self.resident.contains_key(&t)).collect();
         near.sort_by(|&a, &b| {
@@ -241,6 +254,9 @@ impl TileStream {
             if let Some(mut load) = self.load_tile(backend, t) {
                 load.tile = t;
                 loads.push(load);
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
             }
         }
         loads
@@ -281,11 +297,9 @@ impl TileStream {
         }
     }
 
-    /// Unloads the farthest resident tile the zone set no longer wants, if there is one
-    /// — one per call, so the scene's block bases stay consistent across a drain (they
-    /// shift by the removed lengths). The scene drops the tile's collision packs and
-    /// ground triangles; the GPU resources go here.
-    /// Unloads the farthest resident tile the current zone no longer wants. A tile
+    /// Unloads the farthest resident tile the current zone no longer wants, one per
+    /// call, so the scene's block bases stay consistent across a drain (they shift by
+    /// the removed lengths). A tile just outside the wanted list is usually still on
     /// just outside the wanted list is usually still on screen — the draw cull
     /// reaches well past the streaming radius — so with `pressure` unset a tile only
     /// becomes unloadable once it sits a fixed 250 m past the wanted radius (a

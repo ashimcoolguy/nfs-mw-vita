@@ -76,11 +76,13 @@ fn main() {
         }
         glViewport(0, 0, 960, 544);
         let free = |kind: u32| crate::sys::vglMemFree(kind);
+        let total = |kind: u32| crate::sys::vglMemTotal(kind);
         crate::log!(
-            "[NFSMW-VITA] vgl pool free after init: vram={}M ram={}M ext={}M",
+            "[NFSMW-VITA] vgl pools: vram {}/{}M ram {}/{}M free/total",
             free(0) >> 20,
+            total(0) >> 20,
             free(1) >> 20,
-            free(4) >> 20
+            total(1) >> 20
         );
     }
 
@@ -162,7 +164,7 @@ fn main() {
                         }
                         best
                     };
-                    let spawn_updates = stream.update(&mut backend, spawn_map_x, spawn_map_y, usize::MAX);
+                    let spawn_updates = stream.update(&mut backend, spawn_map_x, spawn_map_y, 8, None);
                     let mut sim_ground = SimGround {
                         collision: blackbox_collision::CollisionWorld::new(stream.index.collision_grid.clone()),
                         surfaces: nfsmw_data::car::physics::SurfaceTable::default(),
@@ -291,7 +293,10 @@ fn main() {
             // Physics space back to the world map: (x, y, z) -> (z, -x) on the map plane.
             let (map_x, map_y) = (p.z, -p.x);
             stream.poll_bun(&mut backend);
-            for load in stream.update(&mut backend, map_x, map_y, crate::stream::BATCH) {
+            // A frame's spare time goes to loading: quick tiles batch up, a slow card
+            // read stands alone instead of stretching the hitch.
+            let budget = std::time::Instant::now() + std::time::Duration::from_millis(120);
+            for load in stream.update(&mut backend, map_x, map_y, crate::stream::BATCH, Some(budget)) {
                 for pack in load.packs {
                     ground.collision.insert(pack);
                 }
@@ -361,9 +366,10 @@ fn main() {
             let work = tiles.as_mut().map_or((0, 0, 0), TileStream::take_work);
             let (tiles_loaded, uploads, bun) = work;
             crate::log!(
-                "[NFSMW-VITA] hitch {} ms: tiles+{tiles_loaded} tex+{uploads} bun+{bun} heap_free={}M vgl={}M",
+                "[NFSMW-VITA] hitch {} ms: tiles+{tiles_loaded} tex+{uploads} bun+{bun} heap_free={}M vram={}M ram={}M",
                 dt_us / 1000,
                 unsafe { crate::sys::mallinfo().fordblks >> 20 },
+                unsafe { crate::sys::vglMemFree(0) >> 20 },
                 unsafe { crate::sys::vglMemFree(1) >> 20 },
             );
         }
@@ -375,7 +381,7 @@ fn main() {
                     let p = state.car.position();
                     let under = ground.road_y(p.x, p.z, p.y + 5.0);
                     format!(
-                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?} inst={inst} drawn={drawn} tiles={tiles} refs={refs} heap_used={heap_u}M heap_free={heap_f}M vgl={vgl}M",
+                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?} inst={inst} drawn={drawn} tiles={tiles} refs={refs} heap_used={heap_u}M heap_free={heap_f}M vram={vram}M ram={ram}M",
                         p.x,
                         p.y,
                         p.z,
@@ -386,7 +392,8 @@ fn main() {
                         drawn = crate::backend::last_frame_drawn(),
                         heap_u = unsafe { crate::sys::mallinfo().uordblks / 1024 / 1024 },
                         heap_f = unsafe { crate::sys::mallinfo().fordblks / 1024 / 1024 },
-                        vgl = unsafe { crate::sys::vglMemFree(1) >> 20 },
+                        vram = unsafe { crate::sys::vglMemFree(0) >> 20 },
+                        ram = unsafe { crate::sys::vglMemFree(1) >> 20 },
                     )
                 }
                 (Some(state), None) => format!(
