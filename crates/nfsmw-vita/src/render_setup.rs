@@ -20,6 +20,14 @@ pub fn set_up_lighting(frame: &FrameParams) {
 
         let two_side = [1.0f32];
         sys::glLightModelfv(sys::GL_LIGHT_MODEL_TWO_SIDE, two_side.as_ptr());
+        // vitaGL's core-profile host rejects the two-sided model (GL_INVALID_ENUM); real
+        // vitaGL may accept it. Rejected, undersides keep the front normal and stay dark.
+        if sys::glGetError() != 0 {
+            static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::log!("[NFSMW-VITA] two-sided lighting rejected: undersides stay dark");
+            }
+        }
         let global_ambient = [0.0f32, 0.0f32, 0.0f32, 1.0f32];
         sys::glLightModelfv(sys::GL_LIGHT_MODEL_AMBIENT, global_ambient.as_ptr());
 
