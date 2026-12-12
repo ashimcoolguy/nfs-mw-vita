@@ -15,7 +15,7 @@ use crate::drive::upload_tile;
 const RADIUS: f32 = 350.0;
 /// Tiles loaded or unloaded per [`TileStream::update`], so one frame carries the cost of
 /// only a few section parses and uploads.
-const BATCH: usize = 3;
+const BATCH: usize = 1;
 
 mod fill;
 
@@ -31,15 +31,19 @@ pub struct TileStream {
     library: HashMap<u32, MeshHandle>,
     /// The resident tiles, keyed by section index.
     resident: HashMap<usize, Tile>,
-    /// Textures read out of the Y0 pool at least once: a later tile's missing hash is
-    /// looked up here before falling back to grey (the pool is re-read filtered, cheap).
-    pooled: HashMap<u32, ()>,
+    /// The global bundles' bytes (GLOBALB.BUN, InGameA.bun), read once. Re-reading them
+    /// off the memory card on every tile load was a multi-second hitch on hardware.
+    bundle_cache: HashMap<String, std::sync::Arc<Vec<u8>>>,
     /// Hashes resolved out of TRACKS/STREAML2RA.BUN. They stay resident for the whole
     /// drive: the grey stand-ins baked into the meshes redirect to them, so a tile's
     /// unload must not destroy them.
     bought: HashMap<u32, ()>,
     /// Hashes the stream bun walk has not covered yet.
     pending: HashMap<u32, ()>,
+    /// Hashes a completed stream-bun walk confirmed absent: the walk covers the whole
+    /// file, so a miss is final. Without this a permanently missing hash would restart
+    /// the half-gigabyte sweep on every tile that wants it.
+    dead: std::collections::HashSet<u32>,
     /// Reference counts: how many resident meshes (the library and the tiles) bake a
     /// hash's handle. A texture dies when the last counter drops — destroying it while
     /// any mesh still points at it leaves that mesh sampling a reused GL id.
@@ -109,10 +113,11 @@ impl TileStream {
             grey: std::collections::HashSet::new(),
             library: HashMap::new(),
             resident: HashMap::new(),
-            pooled: HashMap::new(),
+            bundle_cache: HashMap::new(),
             refs: HashMap::new(),
             bought: HashMap::new(),
             pending: HashMap::new(),
+            dead: std::collections::HashSet::new(),
             work: (0, 0, 0),
             bun_worker: None,
         };
@@ -128,23 +133,10 @@ impl TileStream {
         let Ok(mut file) = std::fs::File::open(self.dir.root().join(&self.index.stream_file)) else {
             return;
         };
-        // The Y0 pool's hash list: a later tile's missing hash checks this first.
-        if let Some(y0) = self.section_by_number(2500) {
-            let section = &self.index.sections[y0];
-            if file.seek(std::io::SeekFrom::Start(u64::from(section.file_offset))).is_ok() {
-                let mut scoped = (&mut file).take(u64::from(section.size));
-                match blackbox_tpk::read_texture_packs_ranged(&mut scoped, |_| true) {
-                    Ok(packs) => {
-                        let n = packs.iter().map(|p| p.textures.len()).sum::<usize>();
-                        for tex in packs.into_iter().flat_map(|p| p.textures) {
-                            self.pooled.insert(tex.name_hash, ());
-                        }
-                        crate::log!("[NFSMW-VITA] pool Y0: {n} hashes indexed");
-                    }
-                    Err(e) => crate::log!("[NFSMW-VITA] pool Y0 read failed: {e:#}"),
-                }
-            }
-        }
+        // The Y0 pool needs no synchronous index: the background stream-bun walk covers
+        // the whole file, the pool section included, so every pool texture arrives the
+        // same way as any other one. Walking the 103 MB pool section here only stalled
+        // the loader.
         let Ok(mut data) = load_section(&mut file, x0, &self.index.sections[x0]) else { return };
         let mut wanted = HashMap::new();
         for solid in &data.solids {
@@ -168,9 +160,11 @@ impl TileStream {
         }
         // A group whose texture only exists as the grey stand-in draws as the grey
         // slab (the dark plates over roads: shadow overlays with no texture file).
-        // Dropping the group beats showing the plate.
+        // Dropping the group beats showing the plate — unless the texture is still
+        // on its way (the stream bun walk): dropping then would leave a permanent
+        // hole, because the later redirect fixes the material but not the meshes.
         for solid in &mut data.solids {
-            drop_grey_groups(solid, &self.grey);
+            drop_grey_groups(solid, &self.grey, &self.pending);
         }
         let lookup = |hash: u32| self.materials.get(&hash).copied();
         for solid in &data.solids {
@@ -209,6 +203,10 @@ impl TileStream {
     /// Loads up to `BATCH` not-yet-resident tiles within `RADIUS` of the render-space
     /// point (x, y), nearest first. Returns what each new tile contributes; record where
     /// the scene put the block with [`Self::commit`].
+    ///
+    /// One tile per frame: a tile is a sequential read of its section off the memory
+    /// card plus parse and upload on this thread, and on hardware that is already worth
+    /// a frame-time spike. Batching several multiplies the spike into a freeze.
     pub fn update(&mut self, backend: &mut dyn RenderBackend, x: f32, y: f32) -> Vec<TileLoad> {
         let mut near: Vec<usize> = self
             .index
@@ -360,7 +358,7 @@ impl TileStream {
         let mut instances = Vec::new();
         let mut meshes = Vec::new();
         for solid in &mut data.solids {
-            drop_grey_groups(solid, &self.grey);
+            drop_grey_groups(solid, &self.grey, &self.pending);
         }
         upload_tile(backend, &data, &self.materials, &self.library, &mut instances, &mut meshes);
         self.resident.insert(
@@ -371,15 +369,22 @@ impl TileStream {
     }
 }
 
-/// Removes a solid's groups whose texture only exists as the grey stand-in: the group
-/// would draw as the grey slab (the dark plates over roads: shadow overlays whose
-/// texture file the install simply does not carry). Dropping the group beats the plate.
-fn drop_grey_groups(solid: &mut blackbox_solid::Solid, grey: &std::collections::HashSet<u32>) {
+/// Removes a solid's groups whose texture only exists as the grey stand-in — except the
+/// ones still queued for the stream bun walk: the walk finds nearly every hash (48 of
+/// the 49 the log ever greyed), and a group dropped now can never come back, so its
+/// mountain would keep a hole even after the redirect repairs the material.
+fn drop_grey_groups(
+    solid: &mut blackbox_solid::Solid,
+    grey: &std::collections::HashSet<u32>,
+    pending: &HashMap<u32, ()>,
+) {
     let greyed: Vec<(usize, u32)> = solid
         .groups
         .iter()
         .enumerate()
-        .filter_map(|(i, g)| g.diffuse_texture(solid).filter(|h| grey.contains(h)).map(|h| (i, h)))
+        .filter_map(|(i, g)| {
+            g.diffuse_texture(solid).filter(|h| grey.contains(h) && !pending.contains_key(h)).map(|h| (i, h))
+        })
         .collect();
     if greyed.is_empty() {
         return;

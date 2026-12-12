@@ -10,24 +10,26 @@ use blackbox_gfx::{BlendMode, RenderBackend};
 use super::TileStream;
 
 impl TileStream {
-    /// Uploads the wanted hashes still missing: the Y0 pool (filtered), GLOBALB.BUN, then
-    /// a neutral grey fallback so shapes stay readable.
+    /// Uploads the wanted hashes still missing: the global bundles (cached in memory —
+    /// whole-file card reads per tile were the big hitches), then a grey fallback, then
+    /// the background stream bun walk, which covers the Y0 pool section as well. Until
+    /// the walk resolves a hash, its hidden grey stand-in draws nothing.
     pub(super) fn fill_missing(&mut self, backend: &mut dyn RenderBackend, wanted: &HashMap<u32, ()>) {
         let missing: std::collections::HashSet<u32> =
             wanted.keys().filter(|h| !self.materials.contains_key(h)).copied().collect();
         if missing.is_empty() {
             return;
         }
-        self.fill_from_pool(backend, &missing);
         self.fill_from_bun(backend, &missing, "GLOBAL/GLOBALB.BUN");
         // InGameA.bun carries five world hashes GLOBALB and the pool lack (the grey
         // objects on the map); the sixth is generated at runtime, no file has it.
         self.fill_from_bun(backend, &missing, "GLOBAL/InGameA.bun");
         // Everything else is looked for in TRACKS/STREAML2RA.BUN (the stream bun: half a
         // gigabyte, the walk costs ~0.4 s) in the background; meanwhile a grey stand-in
-        // shows and `poll_bun` redirects it to the real texture once found.
+        // shows and `poll_bun` redirects it to the real texture once found. Hashes a
+        // completed walk proved absent never re-arm it.
         for &hash in missing.iter() {
-            if !self.materials.contains_key(&hash) {
+            if !self.materials.contains_key(&hash) && !self.dead.contains(&hash) {
                 self.pending.insert(hash, ());
             }
         }
@@ -73,43 +75,26 @@ impl TileStream {
         true
     }
 
-    /// Pulls the missing hashes from the Y0 pool, filtered to them (a ranged read of just
-    /// those images; the pool is hundreds of megabytes parsed whole).
-    fn fill_from_pool(&mut self, backend: &mut dyn RenderBackend, missing: &std::collections::HashSet<u32>) {
-        let Some(y0) = self.section_by_number(2500) else { return };
-        let Ok(mut file) = std::fs::File::open(self.dir.root().join(&self.index.stream_file)) else {
-            return;
-        };
-        let section = &self.index.sections[y0];
-        if file.seek(std::io::SeekFrom::Start(u64::from(section.file_offset))).is_err() {
-            return;
-        }
-        let mut scoped = (&mut file).take(u64::from(section.size));
-        if let Ok(packs) = blackbox_tpk::read_texture_packs_ranged(&mut scoped, |h| missing.contains(&h)) {
-            let mut n = 0;
-            for tex in packs.into_iter().flat_map(|p| p.textures) {
-                self.pooled.insert(tex.name_hash, ());
-                if self.insert_material(backend, tex.name_hash, &tex) {
-                    n += 1;
-                }
-            }
-            if n > 0 {
-                crate::log!("[NFSMW-VITA] pool Y0 uploaded {n} textures");
-            }
-        }
-    }
-
     /// Uploads the missing hashes a global bundle carries (GLOBALB.BUN, InGameA.bun).
+    /// The bundle bytes are cached after the first read: re-reading multi-megabyte files
+    /// off the memory card on every tile load was a multi-second hitch on hardware.
     fn fill_from_bun(&mut self, backend: &mut dyn RenderBackend, missing: &std::collections::HashSet<u32>, rel: &str) {
         let still: std::collections::HashSet<u32> =
             missing.iter().filter(|h| !self.materials.contains_key(h)).copied().collect();
         if still.is_empty() {
             return;
         }
-        let Ok(bytes) = std::fs::read(self.dir.root().join(rel)) else {
-            return;
+        let bytes = if let Some(cached) = self.bundle_cache.get(rel) {
+            std::sync::Arc::clone(cached)
+        } else {
+            let Ok(bytes) = std::fs::read(self.dir.root().join(rel)) else {
+                return;
+            };
+            let bytes = std::sync::Arc::new(bytes);
+            self.bundle_cache.insert(rel.to_owned(), std::sync::Arc::clone(&bytes));
+            bytes
         };
-        if let Ok(packs) = blackbox_tpk::read_texture_packs_filtered(&bytes, |h| still.contains(&h)) {
+        if let Ok(packs) = blackbox_tpk::read_texture_packs_filtered(&bytes[..], |h| still.contains(&h)) {
             let mut n = 0;
             for tex in packs.into_iter().flat_map(|p| p.textures) {
                 if self.insert_material(backend, tex.name_hash, &tex) {
@@ -161,7 +146,9 @@ impl TileStream {
             return;
         };
         let mut uploaded = 0usize;
+        let mut found_hashes: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for tex in found {
+            found_hashes.insert(tex.name_hash);
             // The tile that owned the grey stand-in may have unloaded it meanwhile; a
             // texture nothing references is not worth uploading.
             let Some((old, _)) = self.materials.get(&tex.name_hash).copied() else {
@@ -180,6 +167,13 @@ impl TileStream {
         // Only the walked snapshot resolves: misses are final (the bun has no such
         // hash), hashes queued during the walk keep waiting for the next one.
         self.pending.retain(|h, ()| !wanted.contains(h));
+        // A miss from a walk that read the whole file means the hash is nowhere in the
+        // bun: retire it so later tiles drop the group instead of re-walking forever.
+        for h in wanted.iter() {
+            if !found_hashes.contains(h) {
+                self.dead.insert(*h);
+            }
+        }
         if uploaded > 0 {
             crate::log!("[NFSMW-VITA] stream bun redirected {uploaded} textures");
         }
