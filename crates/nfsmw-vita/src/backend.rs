@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use blackbox_gfx::{
-    BackendInfo, Capabilities, CaptureId, DrawRange, EffectLayer, Environment, FrameParams, FrameStatus,
+    BackendInfo, BlendMode, Capabilities, CaptureId, DrawRange, EffectLayer, Environment, FrameParams, FrameStatus,
     GlossyMaterial, GlossyMaterialHandle, GraphicsApi, GraphicsSettings, Instance, LightingRig, MeshDesc, MeshHandle,
     PixelFormat, RenderBackend, RenderError, RenderStats, Resolved, RgbaImage, TextureDesc, TextureHandle, UiLayer,
     UiTextureId, UiTexturePatch,
@@ -21,6 +21,20 @@ static DRAWN: AtomicUsize = AtomicUsize::new(0);
 /// The last frame's draw-call count, for diagnostics logging.
 pub fn last_frame_drawn() -> usize {
     DRAWN.load(Ordering::Relaxed)
+}
+
+/// Drains the error queue left at the end of a frame, counting what it swallowed: an
+/// error raised mid-frame would otherwise surface at the next texture upload and blame
+/// the wrong asset. Logged sparingly.
+pub fn drain_errors() {
+    static FRAMES: AtomicUsize = AtomicUsize::new(0);
+    let mut n = 0;
+    while unsafe { sys::glGetError() } != 0 {
+        n += 1;
+    }
+    if n > 0 && FRAMES.fetch_add(1, Ordering::Relaxed) % 600 == 0 {
+        crate::log!("[NFSMW-VITA] frame swallowed {n} queued GL errors");
+    }
 }
 
 #[derive(Debug)]
@@ -48,6 +62,13 @@ pub struct VitaGlBackend {
     textures: Vec<Option<VitaTexture>>,
     meshes: Vec<Option<VitaMesh>>,
     redirects: HashMap<TextureHandle, TextureHandle>,
+    /// Blend mode per texture handle, overriding the one baked into mesh draws. Meshes
+    /// created while a texture was still the grey stand-in bake `Opaque`; the real
+    /// texture's blend must take over once the redirect resolves.
+    blend_overrides: HashMap<u32, BlendMode>,
+    /// Handles whose draws do not render: the streaming grey stand-ins. The meshes that
+    /// bake them stay; a later redirect to the real texture pops the geometry in.
+    hidden: std::collections::HashSet<u32>,
     white_texture: u32,
     vsync: bool,
     width: u32,
@@ -98,6 +119,8 @@ impl VitaGlBackend {
             textures: Vec::new(),
             meshes: Vec::new(),
             redirects: HashMap::new(),
+            blend_overrides: HashMap::new(),
+            hidden: std::collections::HashSet::new(),
             white_texture: white_tex,
             vsync: true,
             width,
@@ -159,14 +182,33 @@ impl RenderBackend for VitaGlBackend {
             }
         }
         self.redirects.remove(&handle);
+        // The index returns to the pool: a later create_texture may hand it out again,
+        // and the new texture must not inherit the stand-in's invisibility.
+        self.hidden.remove(&(handle.raw() as u32));
+        self.blend_overrides.remove(&(handle.raw() as u32));
     }
 
     fn redirect_texture(&mut self, from: TextureHandle, to: Option<TextureHandle>) {
         if let Some(to_handle) = to {
             self.redirects.insert(from, to_handle);
+            // The redirected-from handle was a stand-in: the geometry baked with it is
+            // real now, so it draws again.
+            self.hidden.remove(&(from.raw() as u32));
         } else {
             self.redirects.remove(&from);
         }
+    }
+
+    fn hide_texture(&mut self, handle: TextureHandle, hidden: bool) {
+        if hidden {
+            self.hidden.insert(handle.raw() as u32);
+        } else {
+            self.hidden.remove(&(handle.raw() as u32));
+        }
+    }
+
+    fn set_texture_blend(&mut self, handle: TextureHandle, blend: BlendMode) {
+        self.blend_overrides.insert(handle.raw() as u32, blend);
     }
 
     fn create_mesh(&mut self, desc: &MeshDesc<'_>) -> MeshHandle {
@@ -194,6 +236,15 @@ impl RenderBackend for VitaGlBackend {
         unsafe {
             sys::glGenBuffers(1, &mut vbo);
             sys::glBindBuffer(sys::GL_ARRAY_BUFFER, vbo);
+            let step = |what: &str| {
+                crate::texfix::gl_error(
+                    &format!("mesh at {what}"),
+                    desc.label,
+                    desc.vertices.len() as i32,
+                    desc.indices.len() as i32,
+                );
+            };
+            step("bind vbo");
 
             // Swap BGRA to RGBA for standard GL color attribute
             let mut vertices = desc.vertices.to_vec();
@@ -207,6 +258,7 @@ impl RenderBackend for VitaGlBackend {
                 vertices.as_ptr() as *const _,
                 sys::GL_STATIC_DRAW,
             );
+            step("vbo data");
 
             // Bake base_vertex into indices so glDrawElements indexes correct vertices without GL_ARB_draw_elements_base_vertex
             let mut indices = desc.indices.to_vec();
@@ -222,6 +274,7 @@ impl RenderBackend for VitaGlBackend {
                 }
             }
 
+            step("gen ibo");
             sys::glGenBuffers(1, &mut ibo);
             sys::glBindBuffer(sys::GL_ELEMENT_ARRAY_BUFFER, ibo);
             sys::glBufferData(
@@ -230,11 +283,10 @@ impl RenderBackend for VitaGlBackend {
                 indices.as_ptr() as *const _,
                 sys::GL_STATIC_DRAW,
             );
+            step("ibo data");
 
             sys::glBindBuffer(sys::GL_ARRAY_BUFFER, 0);
             sys::glBindBuffer(sys::GL_ELEMENT_ARRAY_BUFFER, 0);
-
-            crate::texfix::gl_error("mesh upload", desc.label, desc.vertices.len() as i32, desc.indices.len() as i32);
         }
 
         let handle_idx = self.meshes.len();
@@ -347,18 +399,27 @@ impl RenderBackend for VitaGlBackend {
                 sys::glTexCoordPointer(2, sys::GL_FLOAT, stride, 28 as *const _);
 
                 for draw in &mesh.draws {
-                    // Texture lookup with redirection
+                    // Texture lookup with redirection; a hidden stand-in draw (the
+                    // streaming grey block) is skipped entirely.
                     let actual_handle = draw.texture.map(|h| self.redirects.get(&h).copied().unwrap_or(h));
+                    if actual_handle.is_some_and(|h| self.hidden.contains(&(h.raw() as u32))) {
+                        continue;
+                    }
                     let tex_id = actual_handle
                         .and_then(|h| self.textures.get(h.raw()).and_then(|t| t.as_ref()))
                         .map(|t| t.gl_id)
                         .unwrap_or(self.white_texture);
+                    // The draw's baked blend is what its texture was when the mesh was
+                    // created — possibly the grey stand-in's `Opaque`. A blend override
+                    // from the resolved texture wins (shadow decals, cut-outs).
+                    let blend = actual_handle
+                        .and_then(|h| self.blend_overrides.get(&(h.raw() as u32)).copied())
+                        .unwrap_or(draw.blend);
 
                     sys::glEnable(sys::GL_TEXTURE_2D);
                     sys::glBindTexture(sys::GL_TEXTURE_2D, tex_id);
 
-                    if matches!(draw.blend, blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay)
-                    {
+                    if matches!(blend, blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay) {
                         let mat_diff = [0.60f32, 0.65f32, 0.70f32, 0.50f32];
                         let mat_amb = [0.40f32, 0.45f32, 0.50f32, 0.50f32];
                         let mat_spec = [0.90f32, 0.90f32, 0.90f32, 1.0f32];
@@ -377,7 +438,7 @@ impl RenderBackend for VitaGlBackend {
                     }
 
                     // Blend mode
-                    match draw.blend {
+                    match blend {
                         blackbox_gfx::BlendMode::Opaque => {
                             sys::glDisable(sys::GL_BLEND);
                             sys::glDisable(sys::GL_ALPHA_TEST);
@@ -439,6 +500,8 @@ impl RenderBackend for VitaGlBackend {
                 sys::glDisableClientState(sys::GL_COLOR_ARRAY);
                 sys::glDisableClientState(sys::GL_TEXTURE_COORD_ARRAY);
             }
+
+            crate::backend::drain_errors();
 
             sys::glBindBuffer(sys::GL_ARRAY_BUFFER, 0);
             sys::glBindBuffer(sys::GL_ELEMENT_ARRAY_BUFFER, 0);

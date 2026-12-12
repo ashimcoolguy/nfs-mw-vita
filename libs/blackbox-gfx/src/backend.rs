@@ -1,9 +1,9 @@
 //! The trait every renderer implements.
 
 use crate::{
-    BackendInfo, Capabilities, CaptureId, EffectLayer, Environment, FrameParams, FrameStatus, GlossyMaterial,
-    GlossyMaterialHandle, GraphicsSettings, Instance, LightingRig, MeshDesc, MeshHandle, RenderError, RenderStats,
-    Resolved, RgbaImage, TextureDesc, TextureHandle, UiLayer, UiTextureId, UiTexturePatch, ViewCaptureUi,
+    BackendInfo, BlendMode, Capabilities, CaptureId, EffectLayer, Environment, FrameParams, FrameStatus,
+    GlossyMaterial, GlossyMaterialHandle, GraphicsSettings, Instance, LightingRig, MeshDesc, MeshHandle, RenderError,
+    RenderStats, Resolved, RgbaImage, TextureDesc, TextureHandle, UiLayer, UiTextureId, UiTexturePatch, ViewCaptureUi,
 };
 
 /// A renderer: owns the GPU resources, draws frames.
@@ -118,6 +118,18 @@ pub trait RenderBackend {
 
     /// Draw `to` wherever `from` is used, or stop redirecting `from` when `to` is `None`.
     fn redirect_texture(&mut self, from: TextureHandle, to: Option<TextureHandle>);
+
+    /// Whether draws bound to `handle` render at all. A stand-in texture (the streaming
+    /// grey block) hides instead of drawing: its geometry stays baked and pops in the
+    /// moment [`redirect_texture`](Self::redirect_texture) points the handle at the real
+    /// texture, and a stand-in that is never replaced simply never shows.
+    fn hide_texture(&mut self, _handle: TextureHandle, _hidden: bool) {}
+
+    /// The blend mode draws bound to `handle` use, overriding whatever the mesh baked
+    /// when it was created. A mesh baked while its texture was still the streaming grey
+    /// stand-in carries that stand-in's `Opaque`; the real texture's alpha behaviour
+    /// (shadow decal, cut-out foliage) must win once the redirect resolves.
+    fn set_texture_blend(&mut self, _handle: TextureHandle, _blend: BlendMode) {}
 
     /// Overwrite `region` (`[x, y, width, height]` in texels) of the base level of a texture made with
     /// [`create_texture`](Self::create_texture) in [`PixelFormat::Rgba8`](crate::PixelFormat::Rgba8) with `rgba` (`width * height * 4`
