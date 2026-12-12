@@ -210,7 +210,6 @@ pub fn upload_gl(desc: &TextureDesc<'_>) -> u32 {
             w = (w / 2).max(1);
             h = (h / 2).max(1);
         }
-        gl_error("texture upload", desc.label, desc.width as i32, desc.height as i32);
     }
     id
 }
