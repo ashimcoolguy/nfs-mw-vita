@@ -7,7 +7,7 @@ use std::io::{Read, Seek};
 
 use blackbox_gfx::{BlendMode, RenderBackend};
 
-use super::TileStream;
+use super::{BunWalk, TileStream};
 
 impl TileStream {
     /// Uploads the wanted hashes still missing: the global bundles (cached in memory —
@@ -117,52 +117,100 @@ impl TileStream {
 
     /// Starts the background walk of TRACKS/STREAML2RA.BUN for the pending hashes. The
     /// walk streams the file with seeks and reads only the wanted images' byte ranges,
-    /// so it needs no slice of the half-gigabyte file in the Vita's budget.
+    /// so it needs no slice of the half-gigabyte file in the Vita's budget. Every pack
+    /// it reads goes down the channel at once: on the memory card the walk takes
+    /// seconds, and the world colours in as it goes instead of when it ends.
     fn spawn_bun_walk(&mut self) {
         let wanted: std::collections::HashSet<u32> = self.pending.keys().copied().collect();
         let path = self.dir.root().join("TRACKS/STREAML2RA.BUN");
         let search = wanted.clone();
-        let worker = std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Filled by the worker as packs are read, not as they are uploaded: a texture
+        // the walk found is not a miss even if its stand-in was unloaded meanwhile.
+        let found = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let found_worker = std::sync::Arc::clone(&found);
+        let handle = std::thread::spawn(move || {
             crate::log!("[NFSMW-VITA] bun walk: scanning STREAML2RA.BUN for {} hashes", search.len());
             let started = std::time::Instant::now();
             let Ok(mut file) = std::fs::File::open(path) else {
                 crate::log!("[NFSMW-VITA] bun walk: STREAML2RA.BUN failed to open");
-                return Vec::new();
+                return;
             };
-            let Ok(packs) = blackbox_tpk::read_texture_packs_ranged(&mut file, |h| search.contains(&h)) else {
-                crate::log!("[NFSMW-VITA] bun walk failed after {} ms", started.elapsed().as_millis());
-                return Vec::new();
-            };
-            let found: Vec<_> = packs.into_iter().flat_map(|p| p.textures).collect();
-            crate::log!("[NFSMW-VITA] bun walk: {} textures in {} ms", found.len(), started.elapsed().as_millis());
-            found
+            // Top level only: every pack in the stream bun is a top-level chunk, and the
+            // nested containers hold the world's geometry — 265 MiB the texture walk
+            // would read off the memory card for nothing.
+            let (tx_done, mut packs, mut textures) = (tx, 0usize, 0usize);
+            // Set once the receiver is gone: the keep filter then rejects everything, so
+            // the walk reads no more pixels and ends at the next pack.
+            let stop = std::sync::Arc::new(std::sync::Mutex::new(false));
+            let walked = blackbox_tpk::walk_texture_packs_ranged(
+                &mut file,
+                |h| !*stop.lock().unwrap() && search.contains(&h),
+                false,
+                |pack| {
+                    textures += pack.textures.len();
+                    packs += 1;
+                    found_worker.lock().unwrap().extend(pack.textures.iter().map(|t| t.name_hash));
+                    // The receiver is gone (the stream was dropped): stop reading the card.
+                    if tx_done.send(pack).is_err() {
+                        *stop.lock().unwrap() = true;
+                    }
+                },
+            );
+            if let Err(why) = walked {
+                crate::log!("[NFSMW-VITA] bun walk failed after {} ms: {why}", started.elapsed().as_millis());
+                return;
+            }
+            let ms = started.elapsed().as_millis();
+            crate::log!("[NFSMW-VITA] bun walk: {textures} textures in {packs} packs in {ms} ms");
         });
-        self.bun_worker = Some((wanted, worker));
+        self.bun_worker = Some(BunWalk { wanted, rx, found, handle });
     }
 
-    /// Collects a finished stream-bun walk: uploads what it found and redirects the grey
-    /// stand-ins to the real textures (the meshes keep their baked handles, the backend
-    /// draws through [`RenderBackend::redirect_texture`]). Re-arms itself while pending
-    /// hashes remain, so a drive never waits on a tile load for its textures. Called
-    /// once per frame.
+    /// Drains the stream-bun walk's channel: uploads every pack found since the last
+    /// frame and redirects the grey stand-ins to the real textures (the meshes keep
+    /// their baked handles, the backend draws through [`RenderBackend::redirect_texture`]).
+    /// Once the walk finishes, its misses are retired and a new walk starts while
+    /// pending hashes remain, so a drive never waits on a tile load for its textures.
+    /// Called once per frame.
     pub fn poll_bun(&mut self, backend: &mut dyn RenderBackend) {
         if self.bun_worker.is_none() && !self.pending.is_empty() {
             self.spawn_bun_walk();
         }
-        if !self.bun_worker.as_ref().is_some_and(|(_, w)| w.is_finished()) {
+        let mut uploaded = 0usize;
+        while self.upload_ready_packs(backend, &mut uploaded) {}
+        let Some(walk) = self.bun_worker.as_ref() else {
+            return;
+        };
+        // The walk still running: the rest of its packs arrive in later frames.
+        if !walk.handle.is_finished() {
             return;
         }
-        let Some((wanted, worker)) = self.bun_worker.take() else {
+        let Some(walk) = self.bun_worker.take() else {
             return;
         };
-        let Ok(found) = worker.join() else {
-            self.pending.retain(|h, ()| !wanted.contains(h));
-            return;
+        let found = walk.found.lock().unwrap().clone();
+        let wanted = walk.wanted;
+        self.pending.retain(|h, ()| !wanted.contains(h));
+        // A miss from a walk that read the whole file means the hash is nowhere in the
+        // bun: retire it so later tiles drop the group instead of re-walking forever.
+        for h in wanted.iter() {
+            if !found.contains(h) {
+                self.dead.insert(*h);
+            }
+        }
+        crate::log!("[NFSMW-VITA] bun walk collected: {} found, {} retired", found.len(), wanted.len() - found.len());
+    }
+
+    /// Uploads at most one pack waiting in the walk's channel. `false` when none was.
+    fn upload_ready_packs(&mut self, backend: &mut dyn RenderBackend, uploaded: &mut usize) -> bool {
+        let Some(walk) = self.bun_worker.as_ref() else {
+            return false;
         };
-        let mut uploaded = 0usize;
-        let mut found_hashes: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        for tex in found {
-            found_hashes.insert(tex.name_hash);
+        let Ok(pack) = walk.rx.try_recv() else {
+            return false;
+        };
+        for tex in pack.textures {
             // The tile that owned the grey stand-in may have unloaded it meanwhile; a
             // texture nothing references is not worth uploading.
             let Some((old, _)) = self.materials.get(&tex.name_hash).copied() else {
@@ -180,20 +228,8 @@ impl TileStream {
             self.bought.insert(tex.name_hash, ());
             self.work.2 += 1;
             self.grey.remove(&tex.name_hash);
-            uploaded += 1;
+            *uploaded += 1;
         }
-        // Only the walked snapshot resolves: misses are final (the bun has no such
-        // hash), hashes queued during the walk keep waiting for the next one.
-        self.pending.retain(|h, ()| !wanted.contains(h));
-        // A miss from a walk that read the whole file means the hash is nowhere in the
-        // bun: retire it so later tiles drop the group instead of re-walking forever.
-        for h in wanted.iter() {
-            if !found_hashes.contains(h) {
-                self.dead.insert(*h);
-            }
-        }
-        if uploaded > 0 {
-            crate::log!("[NFSMW-VITA] stream bun redirected {uploaded} textures");
-        }
+        true
     }
 }

@@ -4,7 +4,7 @@ use crate::info::InfoRecord;
 use crate::reader::read_compressed_texture;
 use crate::{
     AlphaUsage, PixelFormat, TexturePack, layout, read_texture_packs, read_texture_packs_filtered,
-    read_texture_packs_ranged,
+    read_texture_packs_ranged, walk_texture_packs_ranged,
 };
 
 const V5: &layout::PackLayout = layout::LAYOUTS[0];
@@ -295,6 +295,19 @@ fn ranged_read_finds_packs_after_other_chunks_and_inside_containers() {
     let packs = read_texture_packs_ranged(&mut std::io::Cursor::new(&file), |_| true).unwrap();
     assert_eq!(packs.len(), 2);
     assert_eq!(packs[0].textures[0].data, pixels(1));
+}
+
+#[test]
+fn ranged_walk_hands_every_pack_to_the_visitor() {
+    let plain = plain_pack(&sample_textures(), Some(0xE5));
+    let compressed = compressed_pack(&sample_textures(), Some(0xE5));
+    for file in [&plain, &compressed] {
+        let expected = read_texture_packs_filtered(file, |_| true).unwrap();
+        let mut seen = Vec::new();
+        let n = walk_texture_packs_ranged(&mut std::io::Cursor::new(file), |_| true, true, |p| seen.push(p)).unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(seen, expected);
+    }
 }
 
 #[test]

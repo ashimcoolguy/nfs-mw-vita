@@ -54,9 +54,19 @@ pub struct TileStream {
     /// This frame's streaming work, attributed to a frame-time spike by `take_work`.
     work: (usize, usize, usize),
     /// The running background walk of the stream bun: the hash snapshot it searches
-    /// for, and its handle. Walks take ~0.4 s and new misses pile up meanwhile — only
-    /// the snapshot's hashes are resolved on collect, the rest keep waiting.
-    bun_worker: Option<(std::collections::HashSet<u32>, std::thread::JoinHandle<Vec<blackbox_tpk::Texture>>)>,
+    /// for, the receiver of the packs it finds (drained every frame, so the world
+    /// colours in while the walk is still running), and the handle whose completion
+    /// ends the walk. New misses pile up meanwhile — only the snapshot's hashes are
+    /// resolved on collect, the rest keep waiting.
+    bun_worker: Option<BunWalk>,
+}
+
+/// A running stream-bun walk: see [`StreamState::bun_worker`].
+struct BunWalk {
+    wanted: std::collections::HashSet<u32>,
+    rx: std::sync::mpsc::Receiver<blackbox_tpk::TexturePack>,
+    found: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
+    handle: std::thread::JoinHandle<()>,
 }
 
 /// One resident tile: its own GPU meshes and texture hashes, its scene contributions.
@@ -94,13 +104,14 @@ pub struct TileUnload {
     pub scene_count: usize,
 }
 
-/// A dropped stream joins its walk thread: the worker holds decoded textures for
-/// the whole walk, and a detached one outliving the stream filled the heap by the
-/// second drive entry (allocation failures right at `load_shared`).
+/// A dropped stream joins its walk thread: a detached one keeps reading the memory
+/// card into a channel nobody drains.
 impl Drop for TileStream {
     fn drop(&mut self) {
-        if let Some((_, worker)) = self.bun_worker.take() {
-            let _ = worker.join();
+        if let Some(walk) = self.bun_worker.take() {
+            // Dropping the receiver fails the worker's next send, which ends its walk.
+            drop(walk.rx);
+            let _ = walk.handle.join();
         }
     }
 }

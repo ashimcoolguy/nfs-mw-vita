@@ -1,7 +1,14 @@
-//! Packs read through a seekable source: the chunk headers are walked with seeks, the pack's info chunks are read, and
-//! only the wanted textures' byte ranges follow. For big uncompressed files (a pack of hundreds of megabytes of which a
-//! few textures are wanted); a wrapped or compressed file must be inflated whole and read with
+//! Packs read through a seekable source with a read-ahead window over the metadata: the
+//! chunk headers and each pack's info chunk come from the window, and only the wanted
+//! textures' byte ranges follow, read exactly. For big uncompressed files (a pack of
+//! hundreds of megabytes of which a few textures are wanted); a wrapped or compressed
+//! file must be inflated whole and read with
 //! [`read_texture_packs_filtered`](crate::read_texture_packs_filtered).
+//!
+//! The window keeps the walk viable on slow storage: a seek-per-header walk of
+//! STREAML2RA.BUN issues 262 000 eight-byte reads (over two minutes on the Vita's memory
+//! card). Reading the headers in small clusters and each pack's info chunk whole cuts
+//! that to a few thousand reads without pulling in pixel data.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -15,6 +22,15 @@ use crate::{Error, Result, TexturePack};
 
 const HEADER: u64 = HEADER_LEN as u64;
 
+/// Refill size for chunk headers. Top-level headers come in small clusters (an
+/// alignment pad or two, then the chunk) separated by the chunks' payloads, so a
+/// larger window would mostly read payload bytes the walk is about to skip.
+const HEADER_WINDOW: usize = 4 * 1024;
+
+/// Refill size for a pack's info chunk. An info chunk is 12–16 KiB and is followed by
+/// the data chunk's header, so one refill of this size covers both.
+const WINDOW: usize = 16 * 1024;
+
 /// Like [`read_texture_packs_filtered`](crate::read_texture_packs_filtered), but over a `Read + Seek` source holding an
 /// unwrapped file from its first byte. Only the chunk headers, each pack's info chunk and the byte ranges of the
 /// textures `keep` accepts are read; the rest of the file is skipped by seeking. The result equals the in-memory read of
@@ -22,43 +38,144 @@ const HEADER: u64 = HEADER_LEN as u64;
 ///
 /// A chunk that overruns its parent ends the walk of that level quietly, as the in-memory walk does.
 pub fn read_texture_packs_ranged<R: Read + Seek>(src: &mut R, keep: impl Fn(u32) -> bool) -> Result<Vec<TexturePack>> {
+    read_texture_packs_ranged_with(src, keep, true)
+}
+
+/// Like [`read_texture_packs_ranged`], with `descend` controlling whether the walk
+/// descends into nested containers. Every texture pack in the shipping stream bundles
+/// sits at depth 0, while the nested containers hold the world's geometry (265 MiB of
+/// STREAML2RA.BUN a texture walk never uses); passing `false` skips those containers.
+pub fn read_texture_packs_ranged_with<R: Read + Seek>(
+    src: &mut R,
+    keep: impl Fn(u32) -> bool,
+    descend: bool,
+) -> Result<Vec<TexturePack>> {
     let len = src.seek(SeekFrom::End(0))?;
+    let mut src = Window::new(src, len);
     let mut packs = Vec::new();
-    walk(src, 0, len, len, &keep, &mut packs)?;
+    walk(&mut src, 0, len, len, &keep, descend, &mut |pack| packs.push(pack))?;
     Ok(packs)
 }
 
-/// Reads `len` bytes at `at`.
-fn read_range<R: Read + Seek>(src: &mut R, at: u64, len: u64) -> Result<Vec<u8>> {
-    src.seek(SeekFrom::Start(at))?;
-    let too_big = || Error::Pack { offset: at as usize, detail: format!("a range of {len} bytes is too big to read") };
-    let mut buf = vec![0u8; usize::try_from(len).map_err(|_| too_big())?];
-    src.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
-/// A chunk header at `at`: `(id, size)`.
-fn read_header<R: Read + Seek>(src: &mut R, at: u64) -> Result<(u32, u64)> {
-    let h = read_range(src, at, HEADER)?;
-    let id = u32::from_le_bytes(h[0..4].try_into().unwrap());
-    let size = u64::from(u32::from_le_bytes(h[4..8].try_into().unwrap()));
-    Ok((id, size))
-}
-
-/// Walks the sibling chunks in `at..end`, descending into containers and reading every texture pack.
-fn walk<R: Read + Seek>(
+/// Streams [`read_texture_packs_ranged_with`]: every pack is passed to `visit` as soon
+/// as it is read, so the caller can show textures while the walk is still running.
+/// Returns the number of packs visited.
+pub fn walk_texture_packs_ranged<R: Read + Seek>(
     src: &mut R,
+    keep: impl Fn(u32) -> bool,
+    descend: bool,
+    mut visit: impl FnMut(TexturePack),
+) -> Result<usize> {
+    let len = src.seek(SeekFrom::End(0))?;
+    let mut src = Window::new(src, len);
+    let mut n = 0;
+    walk(&mut src, 0, len, len, &keep, descend, &mut |pack| {
+        visit(pack);
+        n += 1;
+    })?;
+    Ok(n)
+}
+
+fn too_big(at: u64, len: u64) -> Error {
+    Error::Pack { offset: at as usize, detail: format!("a range of {len} bytes is too big to read") }
+}
+
+fn past_end(at: u64) -> Error {
+    Error::Pack { offset: at as usize, detail: "a range past the end of the file".to_owned() }
+}
+
+/// A seekable source behind a read-ahead window over the file's metadata.
+struct Window<R> {
+    src: R,
+    file_len: u64,
+    buf: Vec<u8>,
+    /// File offset of `buf[0]`.
+    start: u64,
+}
+
+impl<R: Read + Seek> Window<R> {
+    fn new(src: R, file_len: u64) -> Self {
+        Self { src, file_len, buf: Vec::new(), start: 0 }
+    }
+
+    /// `len` bytes of pixel data at `at`, read exactly: the window is for metadata, and
+    /// refilling it around a texture would drag in its neighbours' unwanted pixels.
+    fn read_data(&mut self, at: u64, len: u64) -> Result<Vec<u8>> {
+        let len = usize::try_from(len).map_err(|_| too_big(at, len))?;
+        self.src.seek(SeekFrom::Start(at))?;
+        let mut buf = vec![0u8; len];
+        self.src.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// `len` bytes of metadata at `at` (a pack's info chunk), served from the window
+    /// when they fit in it, otherwise read exactly: what follows such a block is pixel
+    /// data, so reading ahead past it would pull in bytes the walk must not touch.
+    fn read_meta(&mut self, at: u64, len: u64, limit: u64) -> Result<Vec<u8>> {
+        let len = usize::try_from(len).map_err(|_| too_big(at, len))?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if len > WINDOW {
+            return self.read_data(at, len as u64);
+        }
+        self.ensure(at, len, limit)?;
+        let from = (at - self.start) as usize;
+        Ok(self.buf[from..from + len].to_vec())
+    }
+
+    /// Brings `at..at+len` into the window, refilling it when it is not there. A refill
+    /// reads [`HEADER_WINDOW`] for a header — top-level headers come in small clusters
+    /// (an alignment pad or two, then the chunk) separated by the chunks' payloads — and
+    /// exactly `len` for anything larger, never past `limit`.
+    fn ensure(&mut self, at: u64, len: usize, limit: u64) -> Result<()> {
+        let end = at.saturating_add(len as u64);
+        let have_end = self.start.saturating_add(self.buf.len() as u64);
+        if at >= self.start && end <= have_end {
+            return Ok(());
+        }
+        if end > limit.min(self.file_len) {
+            return Err(past_end(at));
+        }
+        let want = if len <= HEADER_LEN {
+            len.max(HEADER_WINDOW).min(limit.min(self.file_len) as usize - at as usize)
+        } else {
+            len
+        };
+        self.src.seek(SeekFrom::Start(at))?;
+        self.buf.resize(want, 0);
+        self.src.read_exact(&mut self.buf)?;
+        self.start = at;
+        Ok(())
+    }
+
+    /// The chunk header at `at`: `(id, size)`. `limit` caps any refill.
+    fn header(&mut self, at: u64, limit: u64) -> Result<(u32, u64)> {
+        self.ensure(at, HEADER_LEN, limit)?;
+        let from = (at - self.start) as usize;
+        let h = &self.buf[from..from + HEADER_LEN];
+        let id = u32::from_le_bytes(h[0..4].try_into().unwrap());
+        let size = u64::from(u32::from_le_bytes(h[4..8].try_into().unwrap()));
+        Ok((id, size))
+    }
+}
+
+/// Walks the sibling chunks in `at..end`, descending into containers when `descend` is
+/// set and reading every texture pack.
+fn walk<R: Read + Seek>(
+    src: &mut Window<R>,
     mut at: u64,
     end: u64,
     file_len: u64,
     keep: &impl Fn(u32) -> bool,
-    out: &mut Vec<TexturePack>,
+    descend: bool,
+    sink: &mut dyn FnMut(TexturePack),
 ) -> Result<()> {
     while at + HEADER <= end {
-        let (id, size) = read_header(src, at)?;
+        let (id, size) = src.header(at, end)?;
         if id == BARE_JDLZ_ID && at + 16 <= end {
             // A bare blob: its 16-byte header stands in for the chunk header, the compressed size sits at byte 12.
-            let tail = read_range(src, at + HEADER, HEADER)?;
+            let tail = src.read_meta(at + HEADER, HEADER, end)?;
             let blob = u64::from(u32::from_le_bytes(tail[4..8].try_into().unwrap()));
             if blob < 16 || blob > end - at {
                 return Ok(());
@@ -71,9 +188,9 @@ fn walk<R: Read + Seek>(
             return Ok(());
         }
         if id == ids::TEXTURE_PACK {
-            read_pack(src, at, payload + size, file_len, keep, out)?;
-        } else if id & CONTAINER_BIT != 0 {
-            walk(src, payload, payload + size, file_len, keep, out)?;
+            read_pack(src, at, payload + size, file_len, keep, sink)?;
+        } else if descend && id & CONTAINER_BIT != 0 {
+            walk(src, payload, payload + size, file_len, keep, descend, sink)?;
         }
         at = payload + size;
     }
@@ -87,12 +204,12 @@ fn child(payload: &[u8], id: u32) -> Option<Chunk<'_>> {
 
 /// Reads the pack chunk at `at` (header) ending at `end`.
 fn read_pack<R: Read + Seek>(
-    src: &mut R,
+    src: &mut Window<R>,
     at: u64,
     end: u64,
     file_len: u64,
     keep: &impl Fn(u32) -> bool,
-    out: &mut Vec<TexturePack>,
+    sink: &mut dyn FnMut(TexturePack),
 ) -> Result<()> {
     let offset = at as usize;
     let err = |detail: &str| Error::Pack { offset, detail: detail.to_owned() };
@@ -103,13 +220,13 @@ fn read_pack<R: Read + Seek>(
     let mut data_seen = false;
     let mut pos = at + HEADER;
     while pos + HEADER <= end {
-        let (id, size) = read_header(src, pos)?;
+        let (id, size) = src.header(pos, end)?;
         let payload = pos + HEADER;
         if size > end - payload {
             break;
         }
         if id == ids::TEXTURE_PACK_INFO && info.is_none() {
-            info = Some(read_range(src, payload, size)?);
+            info = Some(src.read_meta(payload, size, end)?);
         }
         if id == ids::TEXTURE_PACK_DATA && !data_seen {
             data_seen = true;
@@ -125,15 +242,15 @@ fn read_pack<R: Read + Seek>(
         Some(entries) => read_compressed(src, entries.payload, layout, file_len, keep, &mut pack)?,
         None => read_plain(src, offset, &info, array, layout, keep, &mut pack)?,
     }
-    out.push(pack);
+    sink(pack);
     Ok(())
 }
 
 /// The `TexturePackDataArray` child of the data container in `start..end`: `(payload offset, payload length)`.
-fn find_array<R: Read + Seek>(src: &mut R, start: u64, end: u64) -> Result<Option<(u64, u64)>> {
+fn find_array<R: Read + Seek>(src: &mut Window<R>, start: u64, end: u64) -> Result<Option<(u64, u64)>> {
     let mut pos = start;
     while pos + HEADER <= end {
-        let (id, size) = read_header(src, pos)?;
+        let (id, size) = src.header(pos, end)?;
         let payload = pos + HEADER;
         if size > end - payload {
             return Ok(None);
@@ -148,7 +265,7 @@ fn find_array<R: Read + Seek>(src: &mut R, start: u64, end: u64) -> Result<Optio
 
 /// Plain pack: the records are in `info`, the pixels at their placements in the data array.
 fn read_plain<R: Read + Seek>(
-    src: &mut R,
+    src: &mut Window<R>,
     offset: usize,
     info: &[u8],
     array: Option<(u64, u64)>,
@@ -177,10 +294,10 @@ fn read_plain<R: Read + Seek>(
             out.failed.push((rec.name_hash(), "pixel data lies outside TexturePackDataArray".into()));
             continue;
         }
-        let pixels = read_range(src, base + image.0, image.1)?;
+        let pixels = src.read_data(base + image.0, image.1)?;
         let colours = match palette.1 {
             0 => Vec::new(),
-            n => read_range(src, base + palette.0, n)?,
+            n => src.read_data(base + palette.0, n)?,
         };
         out.textures.push(rec.build(plat, pixels, colours));
     }
@@ -189,7 +306,7 @@ fn read_plain<R: Read + Seek>(
 
 /// Compressed pack: one blob per wanted entry, read by its file offset and inflated.
 fn read_compressed<R: Read + Seek>(
-    src: &mut R,
+    src: &mut Window<R>,
     entries: &[u8],
     layout: &'static PackLayout,
     file_len: u64,
@@ -205,7 +322,7 @@ fn read_compressed<R: Read + Seek>(
             out.failed.push((hash, outside_error(hash, offset, csize).to_string()));
             continue;
         }
-        let blob = read_range(src, offset as u64, csize as u64)?;
+        let blob = src.read_data(offset as u64, csize as u64)?;
         match inflate_texture(hash, &blob, usize_, layout) {
             Ok(t) => out.textures.push(t),
             Err(why) => out.failed.push((hash, why.to_string())),
