@@ -86,11 +86,14 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
             // The decoded RGBA is raw (the gain is a DXT-block transform applied to
             // the shipped levels only); every encoded tail level gains itself below.
             let mut level = blackbox_tpk::Level { width: w, height: h, rgba: last_rgba };
-            // vitaGL's internal DXT path crashes on levels below one block, so the
-            // tail stops at 4x4; the sampled chain is complete enough for
-            // GL_LINEAR_MIPMAP_LINEAR down to the smallest full blocks.
+            // vitaGL's internal DXT path crashes on levels narrower than one block
+            // (its stb compressor sees width 1 or 2): the tail stops at the last
+            // level that is a full 4x4 block or bigger.
             while level.width > 4 || level.height > 4 {
                 level = blackbox_tpk::halve(&level);
+                if level.width < 4 || level.height < 4 {
+                    break;
+                }
                 let Some(mut bytes) = blackbox_tpk::encode_level(format, &level) else { break };
                 blackbox_tpk::scale_dxt_colour(t.format, &mut bytes, 200);
                 mips.push(bytes);
