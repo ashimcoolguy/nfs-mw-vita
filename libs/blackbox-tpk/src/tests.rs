@@ -352,6 +352,28 @@ fn indexer_steps_to_the_same_index_as_build() {
 }
 
 #[test]
+fn an_index_round_trips_through_a_cache() {
+    for file in [plain_pack(&sample_textures(), None), compressed_pack(&sample_textures(), None)] {
+        let built = TextureIndex::build(&mut std::io::Cursor::new(&file), true).unwrap();
+        let mut cache = Vec::new();
+        built.to_writer(&mut cache).unwrap();
+        let restored = TextureIndex::from_reader(&mut std::io::Cursor::new(&cache)).unwrap();
+        assert_eq!(built.hashes().count(), restored.hashes().count());
+        for hash in built.hashes() {
+            assert!(restored.contains(hash));
+            let a = built.read(&mut std::io::Cursor::new(&file), hash).unwrap().unwrap();
+            let b = restored.read(&mut std::io::Cursor::new(&file), hash).unwrap().unwrap();
+            assert_eq!((a.name_hash, a.data), (b.name_hash, b.data));
+        }
+    }
+}
+
+#[test]
+fn a_cache_rejects_foreign_bytes() {
+    assert!(TextureIndex::from_reader(&mut std::io::Cursor::new(b"garbage!".as_slice())).is_err());
+}
+
+#[test]
 fn index_reads_a_texture_with_one_seek_and_one_read() {
     let big: Vec<(u32, Vec<u8>)> = (0..8u32).map(|i| (0x100 + i, vec![i as u8; 4096])).collect();
     let file = plain_pack(&big, None);

@@ -12,6 +12,8 @@ pub enum Error {
     UnsupportedVersion { offset: usize, version: u32 },
     #[error("texture 0x{hash:08X}: {detail}")]
     Texture { hash: u32, detail: String },
+    #[error("texture pack index cache: {0}")]
+    Index(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

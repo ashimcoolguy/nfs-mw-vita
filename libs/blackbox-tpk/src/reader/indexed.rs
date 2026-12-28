@@ -7,7 +7,7 @@
 //! every tile: indexing the bundle once turns each of those into a handful of reads.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use blackbox_chunk::{CONTAINER_BIT, HEADER_LEN, ids};
 
@@ -19,6 +19,10 @@ use crate::layout::PackLayout;
 use crate::{Error, Result, Texture};
 
 const HEADER: u64 = HEADER_LEN as u64;
+
+/// The cache file's magic and format version: a mismatch is rebuilt by a new walk.
+const CACHE_MAGIC: &[u8; 8] = b"NFSTPKIX";
+const CACHE_FORMAT: u32 = 1;
 
 /// A plain pack's metadata: the info chunk as read, the data array's placement.
 struct PlainPack {
@@ -228,6 +232,97 @@ impl TextureIndex {
     /// Every hash the source holds.
     pub fn hashes(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_hash.keys().copied()
+    }
+
+    /// Serializes the index: the packs' metadata and the hash table. The pixels stay
+    /// in the source, so a restored index reads them from there as before. A walk of a
+    /// card-speed bundle costs seconds; a cache makes it once per install.
+    pub fn to_writer(&self, out: &mut impl Write) -> Result<()> {
+        out.write_all(CACHE_MAGIC)?;
+        out.write_all(&CACHE_FORMAT.to_le_bytes())?;
+        out.write_all(&(self.packs.len() as u32).to_le_bytes())?;
+        for pack in &self.packs {
+            match pack {
+                Pack::Plain(p) => {
+                    out.write_all(&[0])?;
+                    out.write_all(&p.layout.version.to_le_bytes())?;
+                    out.write_all(&p.base.to_le_bytes())?;
+                    out.write_all(&p.len.to_le_bytes())?;
+                    out.write_all(&(p.info.len() as u32).to_le_bytes())?;
+                    out.write_all(&p.info)?;
+                }
+                Pack::Compressed(p) => {
+                    out.write_all(&[1])?;
+                    out.write_all(&p.layout.version.to_le_bytes())?;
+                    out.write_all(&(p.entries.len() as u32).to_le_bytes())?;
+                    out.write_all(&p.entries)?;
+                }
+            }
+        }
+        out.write_all(&(self.by_hash.len() as u32).to_le_bytes())?;
+        for (&hash, &loc) in &self.by_hash {
+            out.write_all(&hash.to_le_bytes())?;
+            out.write_all(&loc.pack.to_le_bytes())?;
+            out.write_all(&loc.record.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Restores an index written by [`to_writer`](Self::to_writer). `Err` unless the
+    /// bytes carry the cache magic and a known pack layout: a foreign or stale cache
+    /// is rebuilt by walking the source again.
+    pub fn from_reader(src: &mut impl Read) -> Result<Self> {
+        let mut word = [0u8; 4];
+        let mut magic = [0u8; 8];
+        src.read_exact(&mut magic)?;
+        if &magic != CACHE_MAGIC {
+            return Err(Error::Index("the bytes are not a texture index cache".into()));
+        }
+        src.read_exact(&mut word)?;
+        if u32::from_le_bytes(word) != CACHE_FORMAT {
+            return Err(Error::Index("the cache's format version differs".into()));
+        }
+        src.read_exact(&mut word)?;
+        let mut packs = Vec::with_capacity(u32::from_le_bytes(word) as usize);
+        for _ in 0..u32::from_le_bytes(word) {
+            let mut kind = [0u8; 1];
+            src.read_exact(&mut kind)?;
+            src.read_exact(&mut word)?;
+            let Some(layout) = crate::layout::for_version(u32::from_le_bytes(word)) else {
+                return Err(Error::Index("the cache's pack layout is not supported".into()));
+            };
+            match kind[0] {
+                0 => {
+                    let mut span = [0u8; 8];
+                    src.read_exact(&mut span)?;
+                    let base = u64::from_le_bytes(span);
+                    src.read_exact(&mut span)?;
+                    let len = u64::from_le_bytes(span);
+                    src.read_exact(&mut word)?;
+                    let mut info = vec![0u8; u32::from_le_bytes(word) as usize];
+                    src.read_exact(&mut info)?;
+                    packs.push(Pack::Plain(PlainPack { info, base, len, layout }));
+                }
+                1 => {
+                    src.read_exact(&mut word)?;
+                    let mut entries = vec![0u8; u32::from_le_bytes(word) as usize];
+                    src.read_exact(&mut entries)?;
+                    packs.push(Pack::Compressed(CompressedPack { entries, layout }));
+                }
+                _ => return Err(Error::Index("the cache holds an unknown pack kind".into())),
+            }
+        }
+        src.read_exact(&mut word)?;
+        let mut by_hash = HashMap::with_capacity(u32::from_le_bytes(word) as usize);
+        for _ in 0..u32::from_le_bytes(word) {
+            src.read_exact(&mut word)?;
+            let hash = u32::from_le_bytes(word);
+            src.read_exact(&mut word)?;
+            let pack = u32::from_le_bytes(word);
+            src.read_exact(&mut word)?;
+            by_hash.insert(hash, Location { pack, record: u32::from_le_bytes(word) });
+        }
+        Ok(Self { packs, by_hash })
     }
 
     /// Reads one texture by hash: a seek to its pixels, a read, a build. `None` when
