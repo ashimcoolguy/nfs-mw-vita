@@ -681,8 +681,14 @@ impl TileStream {
             }
             let pixels = data.decoded.get(i).and_then(Option::as_deref);
             if let Some(handle) = crate::texfix::upload_predecoded(backend, tex, pixels) {
+                let blend = blackbox_scene::blend_mode(Some(tex));
+                // Meshes baked before this texture resolved carry the grey stand-in's
+                // `Opaque`; the redirect repairs their texture but only a stored blend
+                // override repairs their blend (a punch-through panorama drawn opaque
+                // hangs its transparent holes over the sky as black slabs).
+                backend.set_texture_blend(handle, blend);
                 owned_textures.push(tex.name_hash);
-                self.materials.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(tex))));
+                self.materials.insert(tex.name_hash, (handle, blend));
                 self.work.1 += 1;
             }
         }
