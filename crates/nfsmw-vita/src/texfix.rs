@@ -83,14 +83,9 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
         let level_no = last as u32;
         let (w, h) = ((t.width >> level_no).max(1), (t.height >> level_no).max(1));
         if let Some(last_rgba) = blackbox_tpk::decode_mip_rgba8(t, level_no) {
-            // Undo the 2x gain before averaging: the synthesized tail comes back up
-            // through the same pipeline, and a doubled average doubles again.
+            // The decoded RGBA is raw (the gain is a DXT-block transform applied to
+            // the shipped levels only); every encoded tail level gains itself below.
             let mut level = blackbox_tpk::Level { width: w, height: h, rgba: last_rgba };
-            for p in level.rgba.as_chunks_mut::<4>().0 {
-                for c in &mut p[..3] {
-                    *c = (*c).saturating_div(2);
-                }
-            }
             while level.width > 1 || level.height > 1 {
                 level = blackbox_tpk::halve(&level);
                 let Some(mut bytes) = blackbox_tpk::encode_level(format, &level) else { break };

@@ -263,7 +263,15 @@ fn alpha_block(texels: &[[u8; 4]; 16]) -> [u8; 8] {
     out
 }
 
-/// One level as DXT1 (opaque: alpha is ignored) or DXT5 blocks.
+/// The 8 bytes of a DXT3 alpha block: sixteen 4-bit alphas, row-major little-endian.
+fn alpha_block4(texels: &[[u8; 4]; 16]) -> [u8; 8] {
+    let mut bits = 0u64;
+    for (n, t) in texels.iter().enumerate() {
+        bits |= u64::from((t[3] >> 4) & 0x0f) << (4 * n);
+    }
+    bits.to_le_bytes()
+}
+
 pub fn encode_level(format: PixelFormat, level: &Level) -> Option<Vec<u8>> {
     let (blocks_x, blocks_y) = (level.width.div_ceil(4), level.height.div_ceil(4));
     let mut out = Vec::with_capacity((blocks_x * blocks_y) as usize * format.block_bytes()?);
@@ -272,6 +280,10 @@ pub fn encode_level(format: PixelFormat, level: &Level) -> Option<Vec<u8>> {
             let texels = block(level, bx, by);
             match format {
                 PixelFormat::Dxt1 => out.extend_from_slice(&color_block(&texels)),
+                PixelFormat::Dxt3 => {
+                    out.extend_from_slice(&alpha_block4(&texels));
+                    out.extend_from_slice(&color_block(&texels));
+                }
                 PixelFormat::Dxt5 => {
                     out.extend_from_slice(&alpha_block(&texels));
                     out.extend_from_slice(&color_block(&texels));
