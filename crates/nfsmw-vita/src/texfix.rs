@@ -84,8 +84,10 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
     // - An INCOMPLETE chain samples black past its last level (the sky dome went
     //   black above the horizon): a gated texture's missing tail is synthesized down
     //   to 1x1, making the chain complete.
+    // - Punch-through textures stay out of the gate: the tail's decoder has no DXT1
+    //   1-bit alpha, so the synthesized levels would turn the fence's holes black.
     const MIP_LEVEL0: usize = 128 * 1024;
-    let big = mips[0].len() >= MIP_LEVEL0;
+    let big = t.alpha_usage != AlphaUsage::PunchThrough && mips[0].len() >= MIP_LEVEL0;
     if !big {
         mips.truncate(1);
     }
