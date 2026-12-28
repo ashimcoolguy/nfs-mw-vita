@@ -74,15 +74,19 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
         }
     }
     // vitaGL sizes every level > 0 off the texture's stored chain: each one
-    // reallocates the CDRAM block and re-copies the chain, and a realloc under VRAM
-    // pressure corrupts neighbouring allocations (random crashes mid-drive). Incomplete
-    // chains therefore go up as the lone top level, as they did before the tail
-    // experiment; set MW_MIP_TAIL=1 to opt into the synthesized tail.
+    // reallocates the CDRAM block and re-copies the chain. A realloc that fails under
+    // VRAM pressure falls into a NULL memcpy inside vitaGL and corrupts the heap
+    // (random crashes mid-drive). Multi-level uploads therefore require headroom for
+    // the doubled chain; tight VRAM goes back to the lone top level. Set
+    // MW_MIP_TAIL=1 to also synthesize the missing tail levels.
     let tail = std::env::var("MW_MIP_TAIL").as_deref() == Ok("1");
-    if mips.len() < full as usize && !tail {
+    let chain: usize = mips.iter().map(|m| m.len()).sum();
+    let headroom = 2 * chain + 4 * 1024 * 1024;
+    let fits = chain < 1024 * 1024 || unsafe { crate::sys::vglMemFree(0) } >= headroom;
+    if !fits || (mips.len() < full as usize && !tail) {
         mips.truncate(1);
     }
-    if tail && mips.len() < full as usize {
+    if tail && fits && mips.len() < full as usize {
         let format = match format {
             PixelFormat::Bc1 => blackbox_tpk::PixelFormat::Dxt1,
             PixelFormat::Bc2 => blackbox_tpk::PixelFormat::Dxt3,
