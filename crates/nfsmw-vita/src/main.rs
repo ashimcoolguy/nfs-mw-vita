@@ -311,9 +311,14 @@ fn main() {
                 world_instances.extend(batch);
             }
             // Under memory pressure the hysteresis margin goes: unload anything
-            // stale so streaming can keep up with the budget.
+            // stale so streaming can keep up with the budget. Under VRAM pressure
+            // several go per frame — one per frame was too slow to outrun the pool
+            // running dry (the churn unloaded and reloaded the same tiles instead).
             let pressure = unsafe { crate::sys::mallinfo().fordblks } < 32 * 1024 * 1024;
-            if let Some(unload) = stream.unload_stale(&mut backend, map_x, map_y, pressure) {
+            for _ in 0..4 {
+                let Some(unload) = stream.unload_stale(&mut backend, map_x, map_y, pressure) else {
+                    break;
+                };
                 // Every pack the tile carried goes — a leftover one stays behind as a
                 // wall nobody sees.
                 for section in &unload.sections {

@@ -18,6 +18,19 @@ use grey::drop_grey_groups;
 /// most of it, and the first tile batch after that needs room for its meshes.
 const VRAM_LOW: usize = 8 * 1024 * 1024;
 
+/// VRAM below which streaming shrinks the resident radius: the GL pool ran to
+/// 5 MiB free once — the driver thrashes, and the pool's low-water destruction
+/// starts killing textures meshes still sample (the white buildings).
+const VRAM_PRESSURE: usize = 16 * 1024 * 1024;
+
+/// The resident radius under VRAM pressure, metres: tiles beyond it unload even
+/// though the zone list wants them — the pool cannot hold the whole two-kilometre
+/// radius on top of the library. Unload beyond the larger radius, load within the
+/// smaller: hysteresis so a boundary tile cannot churn (unload one frame, reload
+/// the next).
+const UNLOAD_RADIUS: f32 = 950.0;
+const LOAD_RADIUS: f32 = 900.0;
+
 /// Time one frame gives to reading the X0 library's bytes off the card. The section is
 /// 18.7 MB; sliced reads keep every frame under the budget instead of one 40 s stall.
 const LIB_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
@@ -468,6 +481,14 @@ impl TileStream {
     ) -> Vec<TileLoad> {
         let mut near: Vec<usize> =
             self.zone_sections(x, y).into_iter().filter(|&t| !self.resident.contains_key(&t)).collect();
+        // Under VRAM pressure the resident radius shrinks: tiles beyond it were just
+        // unloaded, and reloading them here would churn the pool to zero (the driver
+        // thrashes, and the low-water destruction kills textures meshes still sample).
+        let vram_free = unsafe { crate::sys::vglMemFree(0) };
+        if vram_free < VRAM_PRESSURE {
+            let load_sq = LOAD_RADIUS * LOAD_RADIUS;
+            near.retain(|&t| self.distance_sq(t, x, y) <= load_sq);
+        }
         near.sort_by(|&a, &b| {
             let da = self.distance_sq(a, x, y);
             let db = self.distance_sq(b, x, y);
@@ -541,21 +562,13 @@ impl TileStream {
         /// meshes and textures in the GL pool, and the pool has no headroom for an
         /// unbounded drive.
         const MAX_RESIDENT: usize = 90;
-        /// VRAM below which streaming shrinks the resident radius: the GL pool ran to
-        /// 5 MiB free once — the driver thrashes, and the pool's low-water destruction
-        /// starts killing textures meshes still sample (the white buildings).
-        const VRAM_PRESSURE: usize = 16 * 1024 * 1024;
-        /// The resident radius under VRAM pressure, metres: tiles beyond it unload
-        /// even though the zone list wants them — the pool cannot hold the whole
-        /// two-kilometre radius on top of the library.
-        const PRESSURE_RADIUS: f32 = 900.0;
         let wanted_list = self.zone_sections(x, y);
         let wanted: std::collections::HashSet<usize> = wanted_list.iter().copied().collect();
         let max_wanted = wanted_list.iter().map(|&t| self.distance_sq(t, x, y)).fold(0.0f32, f32::max).sqrt();
         let vram_free = unsafe { crate::sys::vglMemFree(0) };
         let pressure = pressure || self.resident.len() > MAX_RESIDENT || vram_free < VRAM_PRESSURE;
         let keep_sq =
-            if pressure { PRESSURE_RADIUS * PRESSURE_RADIUS } else { (max_wanted + 250.0) * (max_wanted + 250.0) };
+            if pressure { UNLOAD_RADIUS * UNLOAD_RADIUS } else { (max_wanted + 250.0) * (max_wanted + 250.0) };
         let mut stale: Vec<usize> = self
             .resident
             .keys()
