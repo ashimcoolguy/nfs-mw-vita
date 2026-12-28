@@ -129,9 +129,6 @@ impl TileStream {
     fn open_bun(&mut self) {
         self.bun =
             BunSource::open(&self.dir.root().join("TRACKS/STREAML2RA.BUN"), std::path::Path::new("ux0:data/nfsmw"));
-        if self.bun.is_some() {
-            crate::log!("[NFSMW-VITA] bun index: walking STREAML2RA.BUN");
-        }
     }
 
     /// Gives the frame's budget to the stream bun: first its index (a few chunk

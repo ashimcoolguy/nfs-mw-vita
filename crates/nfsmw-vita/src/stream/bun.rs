@@ -34,6 +34,10 @@ impl BunSource {
             crate::log!("[NFSMW-VITA] bun index: restored from cache, {} textures", index.hashes().count());
             return Some(Self { file, indexer: None, index, indexed: true, cache_path: None });
         }
+        crate::log!(
+            "[NFSMW-VITA] bun index: walking {} ({len} bytes)",
+            bun.file_name().and_then(|n| n.to_str()).unwrap_or("stream bundle")
+        );
         let indexer = blackbox_tpk::Indexer::new(std::fs::File::open(bun).ok()?, false).ok()?;
         Some(Self {
             file,
