@@ -76,22 +76,22 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
     // vitaGL sizes every level > 0 off the texture's stored chain: each one
     // reallocates the CDRAM block and re-copies the chain. A realloc that fails under
     // VRAM pressure falls into a NULL memcpy inside vitaGL and corrupts the heap
-    // (random crashes mid-drive). Two more constraints shape the policy:
-    // - Streaming keeps the pool near full, so a free-memory gate never opens; a size
-    //   gate decides instead. Level 0 at 128 KiB up — the ground, grass, cliff and sky
-    //   papers the eye actually minifies — takes the chain (~88 section textures,
-    //   +11 MiB); everything else stays the lone top level.
-    // - An INCOMPLETE chain samples black past its last level (the sky dome went
-    //   black above the horizon): a gated texture's missing tail is synthesized down
-    //   to 1x1, making the chain complete.
-    // - Punch-through textures stay out of the gate: the tail's decoder has no DXT1
+    // (random crashes mid-drive). Three constraints shape the policy:
+    // - An INCOMPLETE chain samples black past its last level (the sky went
+    //   black above the horizon): every non-punch-through chain is synthesized
+    //   down to 1x1, making it complete. The shipped-only chains cost ~25% less
+    //   but left the small textures (the old lone-top-level policy) sampling the
+    //   missing levels — distant ground aliased into giant coloured blotches
+    //   (the hill-road cracks).
+    // - The synthesized tail costs a few hundred bytes per small texture; over a
+    //   resident tile set that is a few MiB against the 96 MiB pool.
+    // - Punch-through textures stay single-level: the tail's decoder has no DXT1
     //   1-bit alpha, so the synthesized levels would turn the fence's holes black.
-    const MIP_LEVEL0: usize = 128 * 1024;
-    let big = t.alpha_usage != AlphaUsage::PunchThrough && mips[0].len() >= MIP_LEVEL0;
-    if !big {
+    let punch = t.alpha_usage == AlphaUsage::PunchThrough;
+    if punch {
         mips.truncate(1);
     }
-    if big && mips.len() < full as usize {
+    if !punch && mips.len() < full as usize {
         let format = match format {
             PixelFormat::Bc1 => blackbox_tpk::PixelFormat::Dxt1,
             PixelFormat::Bc2 => blackbox_tpk::PixelFormat::Dxt3,
@@ -104,17 +104,19 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
             // The decoded RGBA is raw (the gain is a DXT-block transform applied to
             // the shipped levels only); every encoded tail level gains itself below.
             let mut level = blackbox_tpk::Level { width: w, height: h, rgba: last_rgba };
-            // vitaGL's internal DXT path crashes on levels narrower than one block
-            // (its stb compressor sees width 1 or 2): the tail stops at the last
-            // level that is a full 4x4 block or bigger.
-            while level.width > 4 || level.height > 4 {
+            // The tail runs to 1x1: an incomplete chain makes vitaGL drop to a lone
+            // level and the distant road samples the last stored level stretched
+            // (the giant yellow streaks of the hill roads). vitaGL itself is patched
+            // to swizzle sub-block levels (width 1-2) through the generic path; its
+            // fast sceGxmTransferCopy computed w/4 blocks = 0 there.
+            loop {
                 level = blackbox_tpk::halve(&level);
-                if level.width < 4 || level.height < 4 {
-                    break;
-                }
                 let Some(mut bytes) = blackbox_tpk::encode_level(format, &level) else { break };
                 blackbox_tpk::scale_dxt_colour(t.format, &mut bytes, 200);
                 mips.push(bytes);
+                if level.width == 1 && level.height == 1 {
+                    break;
+                }
             }
         }
     }
