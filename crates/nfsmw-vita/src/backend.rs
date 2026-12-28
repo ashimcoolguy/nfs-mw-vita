@@ -490,6 +490,24 @@ impl RenderBackend for VitaGlBackend {
                         // unlit AND unfogged, or the fog paints them the clear colour.
                         if mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Sky) {
                             sys::glDisable(sys::GL_FOG);
+                            // One-shot probe: what does a Sky draw actually bind? Black
+                            // domes with a blue cap mean one group's texture samples black.
+                            static SKY_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !SKY_PROBE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                let resolved = actual_handle.is_some();
+                                let hidden_now = actual_handle.is_some_and(|h| self.hidden.contains(&(h.raw() as u32)));
+                                let redirected = draw.texture.and_then(|h| self.redirects.get(&h).copied());
+                                let slot_some = actual_handle
+                                    .is_some_and(|h| self.textures.get(h.raw()).map(|t| t.is_some()).unwrap_or(false));
+                                crate::log!(
+                                    "[NFSMW-VITA] sky draw: baked={:?} resolved={resolved} redirected={:?} hidden={hidden_now} slot_some={} blend_baked={:?} glerr={}",
+                                    draw.texture.map(|h| h.raw()),
+                                    redirected.map(|h| h.raw()),
+                                    slot_some,
+                                    draw.blend as u32,
+                                    sys::glGetError(),
+                                );
+                            }
                         } else {
                             sys::glEnable(sys::GL_FOG);
                         }
