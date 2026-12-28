@@ -1,16 +1,29 @@
-//! Texture upload for the vitaGL backend. Ordinary textures go up in their native
-//! compressed format with the whole stored mip chain (the GL pool is 32 MiB — decoded
-//! RGBA chains for the world's textures do not fit, and uploads start failing as grey
-//! and garbled surfaces). Punch-through textures (leaf cards, fences) decode to RGBA8
-//! with the alpha threshold baked into the pixels, because `glAlphaTest` does not
-//! survive the host's core-profile GL through Vita3K.
+//! Texture upload for the vitaGL backend. Textures go up in their native compressed
+//! format with the whole stored mip chain: the VRAM pool is 96 MiB, and decoded RGBA
+//! chains for the world's 1 100 textures (70 MiB against 54 MiB compressed) do not
+//! fit — uploads start failing and objects go missing.
+//!
+//! Punch-through textures (leaf cards, fences) are cut by `glAlphaFunc` at draw time,
+//! which vitaGL's fixed-function shader implements. The host's core-profile GL through
+//! Vita3K ignores the alpha test, so there — and there only — the punch-through
+//! textures decode to RGBA8 with the threshold baked into the pixels.
 
 use blackbox_gfx::{PixelFormat, RenderBackend, TextureDesc, TextureHandle};
 use blackbox_tpk::{AlphaUsage, PixelFormat as TpkFormat, Texture};
 
-/// Uploads `t` with its full mip chain; punch-through textures decode to RGBA8 with the
-/// alpha threshold baked (alpha < 128 becomes 0, else 255), so the cut-out needs no
-/// alpha-test at draw time.
+/// Whether `glAlphaFunc` cuts fragments on this machine: vitaGL's fixed-function
+/// shader applies it on a Vita, while the host's core-profile GL through Vita3K ignores
+/// it. Decided once at the first upload. An emulator is known by its pool maths: more
+/// VRAM free than the pool holds (Vita3K reports 4095 MiB free of 112 MiB) is
+/// impossible on hardware.
+fn alpha_test_works() -> bool {
+    static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKS.get_or_init(|| unsafe { crate::sys::vglMemTotal(0) >= crate::sys::vglMemFree(0) })
+}
+
+/// Uploads `t` with its full mip chain. Punch-through textures stay compressed and are
+/// cut by the alpha test at draw time where it works; elsewhere they decode to RGBA8
+/// with the threshold baked (alpha < 128 becomes 0, else 255).
 pub fn upload(backend: &mut dyn RenderBackend, t: &Texture) -> Option<TextureHandle> {
     upload_predecoded(backend, t, None)
 }
@@ -22,10 +35,10 @@ pub fn upload_predecoded(
     t: &Texture,
     _decoded: Option<&[u8]>,
 ) -> Option<TextureHandle> {
+    let native_dxt = matches!(t.format, TpkFormat::Dxt1 | TpkFormat::Dxt3 | TpkFormat::Dxt5);
     match (t.alpha_usage, t.format) {
-        (AlphaUsage::PunchThrough, _) | (_, TpkFormat::P8 | TpkFormat::Other(_) | TpkFormat::Argb8888) => {
-            upload_decoded(backend, t)
-        }
+        (AlphaUsage::PunchThrough, _) if !native_dxt || !alpha_test_works() => upload_decoded(backend, t),
+        (_, TpkFormat::P8 | TpkFormat::Other(_) | TpkFormat::Argb8888) => upload_decoded(backend, t),
         (_, TpkFormat::Dxt1 | TpkFormat::Dxt3 | TpkFormat::Dxt5) => upload_native(backend, t),
     }
 }

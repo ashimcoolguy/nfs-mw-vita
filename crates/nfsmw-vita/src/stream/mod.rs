@@ -10,6 +10,12 @@ use game_install::GameDir;
 use nfsmw_data::world::{SectionData, WorldIndex, load_section};
 
 use crate::drive::upload_tile;
+use grey::drop_grey_groups;
+
+/// Free VRAM below which an unreferenced stream-bun texture is unloaded with its tile
+/// instead of staying for the drive. The pool is 96 MiB; the spawn's textures fill
+/// most of it, and the first tile batch after that needs room for its meshes.
+const VRAM_LOW: usize = 8 * 1024 * 1024;
 
 /// Tiles one streaming frame of [`TileStream::update`] loads or unloads, so a frame
 /// carries the cost of only a few section parses and uploads (the spawn passes more).
@@ -18,6 +24,7 @@ use crate::drive::upload_tile;
 pub(crate) const BATCH: usize = 6;
 
 mod fill;
+mod grey;
 
 /// The streamed world: what is resident and what the tiles brought.
 pub struct TileStream {
@@ -41,11 +48,13 @@ pub struct TileStream {
     /// drive: the grey stand-ins baked into the meshes redirect to them, so a tile's
     /// unload must not destroy them.
     bought: HashMap<u32, ()>,
-    /// Hashes the stream bun walk has not covered yet.
+    /// Hashes wanted from the stream bun and not yet handed to its reader.
     pending: HashMap<u32, ()>,
-    /// Hashes a completed stream-bun walk confirmed absent: the walk covers the whole
-    /// file, so a miss is final. Without this a permanently missing hash would restart
-    /// the half-gigabyte sweep on every tile that wants it.
+    /// Failed upload attempts per stream-bun hash (out of VRAM): see `fill::MAX_RETRIES`.
+    retries: HashMap<u32, usize>,
+    /// Hashes the bundle's index has no entry for: absent from the stream bun for good.
+    /// Without this a permanently missing hash would be ordered again by every tile
+    /// that wants it.
     dead: std::collections::HashSet<u32>,
     /// Reference counts: how many resident meshes (the library and the tiles) bake a
     /// hash's handle. A texture dies when the last counter drops — destroying it while
@@ -53,19 +62,22 @@ pub struct TileStream {
     refs: HashMap<u32, usize>,
     /// This frame's streaming work, attributed to a frame-time spike by `take_work`.
     work: (usize, usize, usize),
-    /// The running background walk of the stream bun: the hash snapshot it searches
-    /// for, the receiver of the packs it finds (drained every frame, so the world
-    /// colours in while the walk is still running), and the handle whose completion
-    /// ends the walk. New misses pile up meanwhile — only the snapshot's hashes are
-    /// resolved on collect, the rest keep waiting.
-    bun_worker: Option<BunWalk>,
+    /// The background reader of the stream bun, started on the first miss. It indexes
+    /// the bundle once, then serves every ordered hash with a direct read; its packs
+    /// are drained every frame, so the world colours in while it works.
+    bun_worker: Option<BunReader>,
 }
 
-/// A running stream-bun walk: see [`StreamState::bun_worker`].
-struct BunWalk {
-    wanted: std::collections::HashSet<u32>,
-    rx: std::sync::mpsc::Receiver<blackbox_tpk::TexturePack>,
+/// The background reader of TRACKS/STREAML2RA.BUN: see [`TileStream::bun_worker`].
+struct BunReader {
+    orders: std::sync::mpsc::Sender<u32>,
+    packs: std::sync::mpsc::Receiver<blackbox_tpk::TexturePack>,
+    /// Hashes sent to the reader and not yet answered (found or missed).
+    outstanding: std::collections::HashSet<u32>,
+    /// The hashes the reader answered with a pack, noted before the pack is sent.
     found: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
+    /// The hashes the reader looked up and missed: absent from the bundle.
+    missed: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
     handle: std::thread::JoinHandle<()>,
 }
 
@@ -104,14 +116,15 @@ pub struct TileUnload {
     pub scene_count: usize,
 }
 
-/// A dropped stream joins its walk thread: a detached one keeps reading the memory
+/// A dropped stream joins its reader thread: a detached one keeps reading the memory
 /// card into a channel nobody drains.
 impl Drop for TileStream {
     fn drop(&mut self) {
-        if let Some(walk) = self.bun_worker.take() {
-            // Dropping the receiver fails the worker's next send, which ends its walk.
-            drop(walk.rx);
-            let _ = walk.handle.join();
+        if let Some(reader) = self.bun_worker.take() {
+            // Dropping both ends ends the reader's loop: `recv` errs on a closed channel.
+            drop(reader.orders);
+            drop(reader.packs);
+            let _ = reader.handle.join();
         }
     }
 }
@@ -132,6 +145,7 @@ impl TileStream {
             refs: HashMap::new(),
             bought: HashMap::new(),
             pending: HashMap::new(),
+            retries: HashMap::new(),
             dead: std::collections::HashSet::new(),
             work: (0, 0, 0),
             bun_worker: None,
@@ -349,17 +363,23 @@ impl TileStream {
         for handle in &tile.meshes {
             backend.destroy_mesh(*handle);
         }
+        // Stream-bun textures normally stay for the whole drive (the grey stand-ins
+        // baked into the meshes redirect to them). Once the VRAM pool runs low, one
+        // nothing references goes too: the index re-reads it in a frame when a tile
+        // wants it back, against a missing object while the pool is empty.
+        let vram_low = unsafe { crate::sys::vglMemFree(0) } < VRAM_LOW;
         for hash in &tile.used {
             let Some(count) = self.refs.get_mut(hash) else {
                 continue;
             };
             *count -= 1;
-            // A stream-bun texture stays: other tiles' meshes redirect their grey
-            // stand-ins to it, destroying it would leave them on a dead handle.
-            if *count > 0 || self.bought.contains_key(hash) {
+            // Above the line a stream-bun texture stays even unreferenced: a tile
+            // coming back would otherwise re-read it off the card.
+            if *count > 0 || (self.bought.contains_key(hash) && !vram_low) {
                 continue;
             }
             self.refs.remove(hash);
+            self.bought.remove(hash);
             // Sanity: a hash a still-resident tile bakes must never die — drawing it
             // after the destroy samples a deleted GL texture (the dark slabs).
             if self.resident.values().any(|t| t.used.contains(hash)) {
@@ -447,32 +467,5 @@ impl TileStream {
             Tile { meshes, used, scene_base: 0, scene_count: instances.len(), collision_sections: sections.clone() },
         );
         Some(TileLoad { tile: t, instances, packs, sections })
-    }
-}
-
-/// Removes a solid's groups whose texture only exists as the grey stand-in — except the
-/// ones still queued for the stream bun walk: the walk finds nearly every hash (48 of
-/// the 49 the log ever greyed), and a group dropped now can never come back, so its
-/// mountain would keep a hole even after the redirect repairs the material.
-fn drop_grey_groups(
-    solid: &mut blackbox_solid::Solid,
-    grey: &std::collections::HashSet<u32>,
-    pending: &HashMap<u32, ()>,
-) {
-    let greyed: Vec<(usize, u32)> = solid
-        .groups
-        .iter()
-        .enumerate()
-        .filter_map(|(i, g)| {
-            g.diffuse_texture(solid).filter(|h| grey.contains(h) && !pending.contains_key(h)).map(|h| (i, h))
-        })
-        .collect();
-    if greyed.is_empty() {
-        return;
-    }
-    let hashes: Vec<String> = greyed.iter().map(|(_, h)| format!("{h:08X}")).collect();
-    crate::log!("[NFSMW-VITA] drop grey groups {}: {} x {}", solid.name, greyed.len(), hashes.join(","));
-    for (i, _) in greyed.into_iter().rev() {
-        solid.groups.remove(i);
     }
 }
