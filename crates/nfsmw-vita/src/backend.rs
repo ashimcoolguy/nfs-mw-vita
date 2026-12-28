@@ -350,8 +350,12 @@ impl RenderBackend for VitaGlBackend {
 
             // Projection matrix
             sys::glMatrixMode(sys::GL_PROJECTION);
+            let (fov_y, aspect, near) = match frame.projection {
+                blackbox_gfx::Projection::PerspectiveInfiniteReverse { fov_y, aspect, near } => (fov_y, aspect, near),
+                blackbox_gfx::Projection::Identity => (0.0, 1.0, 0.0),
+            };
             let proj = match frame.projection {
-                blackbox_gfx::Projection::PerspectiveInfiniteReverse { fov_y, aspect, near } => {
+                blackbox_gfx::Projection::PerspectiveInfiniteReverse { .. } => {
                     glam::camera::rh::proj::opengl::perspective(fov_y, aspect, near, 2000.0)
                 }
                 blackbox_gfx::Projection::Identity => glam::Mat4::IDENTITY,
@@ -378,161 +382,182 @@ impl RenderBackend for VitaGlBackend {
             let eye = frame.camera_position;
             const CULL: f32 = 2000.0;
 
-            for instance in instances {
-                let Some(Some(mesh)) = self.meshes.get(instance.mesh.raw()) else {
-                    continue;
-                };
-                // Backdrops (the PAN_* panoramas) never write depth: they are the
-                // background everything else draws over, whatever the order.
-                sys::glDepthMask(if mesh.backdrop { 0 } else { 1 });
-                if crate::render_setup::culled(&instance.transform, mesh.center, mesh.radius, &frustum, eye, CULL) {
-                    continue;
-                }
-                let modelview = frame.view * instance.transform;
-                sys::glMatrixMode(sys::GL_MODELVIEW);
-                sys::glLoadMatrixf(modelview.to_cols_array().as_ptr());
-
-                sys::glBindBuffer(sys::GL_ARRAY_BUFFER, mesh.vbo);
-                sys::glBindBuffer(sys::GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
-
-                sys::glEnableClientState(sys::GL_VERTEX_ARRAY);
-                sys::glVertexPointer(3, sys::GL_FLOAT, stride, std::ptr::null());
-
-                // The world's baked texture shading draws full-bright (emission 1) without the
-                // vertices' occlusion bytes; the car keeps its baked shading, except lit lamps,
-                // whose Prelit draws are unlit too.
-                sys::glColor4f(1.0, 1.0, 1.0, 1.0);
-                let full_bright = instance.emission >= 1.0
-                    || mesh
-                        .draws
-                        .iter()
-                        .any(|d| matches!(d.shading, blackbox_gfx::Shading::Prelit | blackbox_gfx::Shading::Sky));
-                if full_bright {
-                    sys::glDisableClientState(sys::GL_COLOR_ARRAY);
+            // Two passes. Backdrops (sky domes, PAN_* panoramas) draw first under a
+            // 25 km projection: the domes are 19 km across, and the ordinary 2 km far
+            // plane clipped them into a black sky. They never write depth, so the
+            // world pass draws straight over them.
+            let proj_far = glam::camera::rh::proj::opengl::perspective(fov_y, aspect, near, 25000.0);
+            let frustum_far = Frustum::from_view_proj(&(proj_far * frame.view));
+            for pass in 0..2 {
+                if pass == 0 {
+                    sys::glMatrixMode(sys::GL_PROJECTION);
+                    sys::glLoadMatrixf(proj_far.to_cols_array().as_ptr());
+                    sys::glDisable(sys::GL_FOG);
+                    sys::glDepthMask(0);
                 } else {
-                    sys::glEnableClientState(sys::GL_COLOR_ARRAY);
-                    sys::glColorPointer(4, sys::GL_UNSIGNED_BYTE, stride, 24 as *const _);
+                    sys::glMatrixMode(sys::GL_PROJECTION);
+                    sys::glLoadMatrixf(proj.to_cols_array().as_ptr());
+                    sys::glEnable(sys::GL_FOG);
+                    sys::glDepthMask(1);
                 }
-
-                sys::glEnableClientState(sys::GL_TEXTURE_COORD_ARRAY);
-                sys::glTexCoordPointer(2, sys::GL_FLOAT, stride, 28 as *const _);
-
-                for draw in &mesh.draws {
-                    // Texture lookup with redirection; a hidden stand-in draw (the
-                    // streaming grey block) is skipped entirely.
-                    let actual_handle = draw.texture.map(|h| self.redirects.get(&h).copied().unwrap_or(h));
-                    if actual_handle.is_some_and(|h| self.hidden.contains(&(h.raw() as u32))) {
+                for instance in instances {
+                    let Some(Some(mesh)) = self.meshes.get(instance.mesh.raw()) else {
+                        continue;
+                    };
+                    if mesh.backdrop != (pass == 0) {
                         continue;
                     }
-                    let tex_id = actual_handle
-                        .and_then(|h| self.textures.get(h.raw()).and_then(|t| t.as_ref()))
-                        .map(|t| t.gl_id)
-                        .unwrap_or(self.white_texture);
-                    // The draw's baked blend is what its texture was when the mesh was
-                    // created — possibly the grey stand-in's `Opaque`. A blend override
-                    // from the resolved texture wins (shadow decals, cut-outs). Sky draws
-                    // go opaque regardless: their textures' gradient alpha is not
-                    // transparency, and blended the dome greys out over the clear colour.
-                    let sky_draw = draw.shading == blackbox_gfx::Shading::Sky;
-                    let blend = if sky_draw {
-                        blackbox_gfx::BlendMode::Opaque
-                    } else {
-                        actual_handle
-                            .and_then(|h| self.blend_overrides.get(&(h.raw() as u32)).copied())
-                            .unwrap_or(draw.blend)
-                    };
+                    let frustum = if pass == 0 { &frustum_far } else { &frustum };
+                    if crate::render_setup::culled(&instance.transform, mesh.center, mesh.radius, frustum, eye, CULL) {
+                        continue;
+                    }
+                    let modelview = frame.view * instance.transform;
+                    sys::glMatrixMode(sys::GL_MODELVIEW);
+                    sys::glLoadMatrixf(modelview.to_cols_array().as_ptr());
 
-                    sys::glEnable(sys::GL_TEXTURE_2D);
-                    sys::glBindTexture(sys::GL_TEXTURE_2D, tex_id);
+                    sys::glBindBuffer(sys::GL_ARRAY_BUFFER, mesh.vbo);
+                    sys::glBindBuffer(sys::GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
 
-                    // The sky domes (Shading::Sky) sit past any fog end — they draw
-                    // unlit AND unfogged, or the fog paints them the clear colour.
-                    if mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Sky) {
-                        sys::glDisable(sys::GL_FOG);
+                    sys::glEnableClientState(sys::GL_VERTEX_ARRAY);
+                    sys::glVertexPointer(3, sys::GL_FLOAT, stride, std::ptr::null());
+
+                    // The world's baked texture shading draws full-bright (emission 1) without the
+                    // vertices' occlusion bytes; the car keeps its baked shading, except lit lamps,
+                    // whose Prelit draws are unlit too.
+                    sys::glColor4f(1.0, 1.0, 1.0, 1.0);
+                    let full_bright = instance.emission >= 1.0
+                        || mesh
+                            .draws
+                            .iter()
+                            .any(|d| matches!(d.shading, blackbox_gfx::Shading::Prelit | blackbox_gfx::Shading::Sky));
+                    if full_bright {
+                        sys::glDisableClientState(sys::GL_COLOR_ARRAY);
                     } else {
-                        sys::glEnable(sys::GL_FOG);
+                        sys::glEnableClientState(sys::GL_COLOR_ARRAY);
+                        sys::glColorPointer(4, sys::GL_UNSIGNED_BYTE, stride, 24 as *const _);
                     }
 
-                    if matches!(blend, blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay) {
-                        let mat_diff = [0.60f32, 0.65f32, 0.70f32, 0.50f32];
-                        let mat_amb = [0.40f32, 0.45f32, 0.50f32, 0.50f32];
-                        let mat_spec = [0.90f32, 0.90f32, 0.90f32, 1.0f32];
-                        sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_DIFFUSE, mat_diff.as_ptr());
-                        sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_AMBIENT, mat_amb.as_ptr());
-                        sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_SPECULAR, mat_spec.as_ptr());
-                        sys::glMaterialf(sys::GL_FRONT_AND_BACK, sys::GL_SHININESS, 64.0);
-                    } else {
-                        let mat_diff = [1.0f32, 1.0f32, 1.0f32, 1.0f32];
-                        let mat_amb = [0.55f32, 0.55f32, 0.58f32, 1.0f32];
-                        let mat_spec = [0.35f32, 0.35f32, 0.35f32, 1.0f32];
-                        sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_DIFFUSE, mat_diff.as_ptr());
-                        sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_AMBIENT, mat_amb.as_ptr());
-                        sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_SPECULAR, mat_spec.as_ptr());
-                        sys::glMaterialf(sys::GL_FRONT_AND_BACK, sys::GL_SHININESS, 20.0);
+                    sys::glEnableClientState(sys::GL_TEXTURE_COORD_ARRAY);
+                    sys::glTexCoordPointer(2, sys::GL_FLOAT, stride, 28 as *const _);
+
+                    for draw in &mesh.draws {
+                        // Texture lookup with redirection; a hidden stand-in draw (the
+                        // streaming grey block) is skipped entirely.
+                        let actual_handle = draw.texture.map(|h| self.redirects.get(&h).copied().unwrap_or(h));
+                        if actual_handle.is_some_and(|h| self.hidden.contains(&(h.raw() as u32))) {
+                            continue;
+                        }
+                        let tex_id = actual_handle
+                            .and_then(|h| self.textures.get(h.raw()).and_then(|t| t.as_ref()))
+                            .map(|t| t.gl_id)
+                            .unwrap_or(self.white_texture);
+                        // The draw's baked blend is what its texture was when the mesh was
+                        // created — possibly the grey stand-in's `Opaque`. A blend override
+                        // from the resolved texture wins (shadow decals, cut-outs). Sky draws
+                        // go opaque regardless: their textures' gradient alpha is not
+                        // transparency, and blended the dome greys out over the clear colour.
+                        let sky_draw = draw.shading == blackbox_gfx::Shading::Sky;
+                        let blend = if sky_draw {
+                            blackbox_gfx::BlendMode::Opaque
+                        } else {
+                            actual_handle
+                                .and_then(|h| self.blend_overrides.get(&(h.raw() as u32)).copied())
+                                .unwrap_or(draw.blend)
+                        };
+
+                        sys::glEnable(sys::GL_TEXTURE_2D);
+                        sys::glBindTexture(sys::GL_TEXTURE_2D, tex_id);
+
+                        // The sky domes (Shading::Sky) sit past any fog end — they draw
+                        // unlit AND unfogged, or the fog paints them the clear colour.
+                        if mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Sky) {
+                            sys::glDisable(sys::GL_FOG);
+                        } else {
+                            sys::glEnable(sys::GL_FOG);
+                        }
+
+                        if matches!(blend, blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay)
+                        {
+                            let mat_diff = [0.60f32, 0.65f32, 0.70f32, 0.50f32];
+                            let mat_amb = [0.40f32, 0.45f32, 0.50f32, 0.50f32];
+                            let mat_spec = [0.90f32, 0.90f32, 0.90f32, 1.0f32];
+                            sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_DIFFUSE, mat_diff.as_ptr());
+                            sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_AMBIENT, mat_amb.as_ptr());
+                            sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_SPECULAR, mat_spec.as_ptr());
+                            sys::glMaterialf(sys::GL_FRONT_AND_BACK, sys::GL_SHININESS, 64.0);
+                        } else {
+                            let mat_diff = [1.0f32, 1.0f32, 1.0f32, 1.0f32];
+                            let mat_amb = [0.55f32, 0.55f32, 0.58f32, 1.0f32];
+                            let mat_spec = [0.35f32, 0.35f32, 0.35f32, 1.0f32];
+                            sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_DIFFUSE, mat_diff.as_ptr());
+                            sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_AMBIENT, mat_amb.as_ptr());
+                            sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_SPECULAR, mat_spec.as_ptr());
+                            sys::glMaterialf(sys::GL_FRONT_AND_BACK, sys::GL_SHININESS, 20.0);
+                        }
+
+                        // Blend mode
+                        match blend {
+                            blackbox_gfx::BlendMode::Opaque => {
+                                sys::glDisable(sys::GL_BLEND);
+                                sys::glDisable(sys::GL_ALPHA_TEST);
+                                sys::glDepthMask(1);
+                            }
+                            blackbox_gfx::BlendMode::AlphaTest => {
+                                // glAlphaTest does not survive the host's core-profile GL
+                                // through Vita3K (the punch-through alpha is baked to 0/255
+                                // at decode), so the cut-out runs on blending: a transparent
+                                // pixel contributes nothing and the background survives.
+                                sys::glEnable(sys::GL_BLEND);
+                                sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE_MINUS_SRC_ALPHA);
+                                sys::glEnable(sys::GL_ALPHA_TEST);
+                                sys::glAlphaFunc(sys::GL_GREATER, 0.5);
+                                sys::glDepthMask(1);
+                            }
+                            blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay => {
+                                sys::glEnable(sys::GL_BLEND);
+                                sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE_MINUS_SRC_ALPHA);
+                                sys::glDisable(sys::GL_ALPHA_TEST);
+                                sys::glDepthMask(0);
+                            }
+                            blackbox_gfx::BlendMode::Additive => {
+                                sys::glEnable(sys::GL_BLEND);
+                                sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE);
+                                sys::glDisable(sys::GL_ALPHA_TEST);
+                                sys::glDepthMask(0);
+                            }
+                            blackbox_gfx::BlendMode::Subtractive => {
+                                sys::glEnable(sys::GL_BLEND);
+                                sys::glBlendFunc(sys::GL_ZERO, sys::GL_ONE_MINUS_SRC_COLOR);
+                                sys::glDisable(sys::GL_ALPHA_TEST);
+                                sys::glDepthMask(0);
+                            }
+                        }
+
+                        // Face culling
+                        if draw.two_sided {
+                            sys::glDisable(sys::GL_CULL_FACE);
+                        } else {
+                            sys::glEnable(sys::GL_CULL_FACE);
+                            sys::glCullFace(sys::GL_BACK);
+                        }
+
+                        // Disable dynamic lighting to avoid VitaGL FFP shader recompiler normal-pack rainbow artifacts
+                        sys::glDisable(sys::GL_LIGHTING);
+
+                        let index_offset = (draw.first_index as usize * 2) as *const c_void;
+                        DRAWN.fetch_add(1, Ordering::Relaxed);
+                        sys::glDrawElements(
+                            sys::GL_TRIANGLES,
+                            draw.index_count as i32,
+                            sys::GL_UNSIGNED_SHORT,
+                            index_offset,
+                        );
                     }
 
-                    // Blend mode
-                    match blend {
-                        blackbox_gfx::BlendMode::Opaque => {
-                            sys::glDisable(sys::GL_BLEND);
-                            sys::glDisable(sys::GL_ALPHA_TEST);
-                            sys::glDepthMask(1);
-                        }
-                        blackbox_gfx::BlendMode::AlphaTest => {
-                            // glAlphaTest does not survive the host's core-profile GL
-                            // through Vita3K (the punch-through alpha is baked to 0/255
-                            // at decode), so the cut-out runs on blending: a transparent
-                            // pixel contributes nothing and the background survives.
-                            sys::glEnable(sys::GL_BLEND);
-                            sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE_MINUS_SRC_ALPHA);
-                            sys::glEnable(sys::GL_ALPHA_TEST);
-                            sys::glAlphaFunc(sys::GL_GREATER, 0.5);
-                            sys::glDepthMask(1);
-                        }
-                        blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay => {
-                            sys::glEnable(sys::GL_BLEND);
-                            sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE_MINUS_SRC_ALPHA);
-                            sys::glDisable(sys::GL_ALPHA_TEST);
-                            sys::glDepthMask(0);
-                        }
-                        blackbox_gfx::BlendMode::Additive => {
-                            sys::glEnable(sys::GL_BLEND);
-                            sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE);
-                            sys::glDisable(sys::GL_ALPHA_TEST);
-                            sys::glDepthMask(0);
-                        }
-                        blackbox_gfx::BlendMode::Subtractive => {
-                            sys::glEnable(sys::GL_BLEND);
-                            sys::glBlendFunc(sys::GL_ZERO, sys::GL_ONE_MINUS_SRC_COLOR);
-                            sys::glDisable(sys::GL_ALPHA_TEST);
-                            sys::glDepthMask(0);
-                        }
-                    }
-
-                    // Face culling
-                    if draw.two_sided {
-                        sys::glDisable(sys::GL_CULL_FACE);
-                    } else {
-                        sys::glEnable(sys::GL_CULL_FACE);
-                        sys::glCullFace(sys::GL_BACK);
-                    }
-
-                    // Disable dynamic lighting to avoid VitaGL FFP shader recompiler normal-pack rainbow artifacts
-                    sys::glDisable(sys::GL_LIGHTING);
-
-                    let index_offset = (draw.first_index as usize * 2) as *const c_void;
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    sys::glDrawElements(
-                        sys::GL_TRIANGLES,
-                        draw.index_count as i32,
-                        sys::GL_UNSIGNED_SHORT,
-                        index_offset,
-                    );
+                    sys::glDisableClientState(sys::GL_VERTEX_ARRAY);
+                    sys::glDisableClientState(sys::GL_COLOR_ARRAY);
+                    sys::glDisableClientState(sys::GL_TEXTURE_COORD_ARRAY);
                 }
-
-                sys::glDisableClientState(sys::GL_VERTEX_ARRAY);
-                sys::glDisableClientState(sys::GL_COLOR_ARRAY);
-                sys::glDisableClientState(sys::GL_TEXTURE_COORD_ARRAY);
             }
 
             crate::backend::drain_errors();
