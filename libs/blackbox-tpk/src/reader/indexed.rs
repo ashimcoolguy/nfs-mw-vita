@@ -53,50 +53,91 @@ pub struct TextureIndex {
     by_hash: HashMap<u32, Location>,
 }
 
+/// A [`TextureIndex`] under construction, one top-level chunk per [`step`](Self::step):
+/// the walk of a half-gigabyte bundle is ~5 000 small reads, which a frame loop on a
+/// memory card spreads over frames instead of blocking on.
+pub struct Indexer<R> {
+    src: Window<R>,
+    descend: bool,
+    at: u64,
+    end: u64,
+    stack: Vec<(u64, u64)>,
+    done: bool,
+}
+
+impl<R: Read + Seek> Indexer<R> {
+    /// Starts indexing `src` as [`TextureIndex::build`] would.
+    pub fn new(src: R, descend: bool) -> Result<Self> {
+        let mut src = src;
+        let file_len = src.seek(SeekFrom::End(0))?;
+        Ok(Self { src: Window::new(src, file_len), descend, at: 0, end: file_len, stack: Vec::new(), done: false })
+    }
+
+    /// Indexes the next top-level chunk into `index`. `false` once the source is
+    /// exhausted; calling it again is a no-op that keeps returning `false`.
+    pub fn step(&mut self, index: &mut TextureIndex) -> Result<bool> {
+        if self.done {
+            return Ok(false);
+        }
+        loop {
+            if self.at + HEADER > self.end {
+                let Some(next) = self.stack.pop() else {
+                    self.done = true;
+                    return Ok(false);
+                };
+                (self.at, self.end) = next;
+                continue;
+            }
+            let (id, size) = self.src.header(self.at, self.end)?;
+            let payload = self.at + HEADER;
+            if size > self.end - payload {
+                let Some(next) = self.stack.pop() else {
+                    self.done = true;
+                    return Ok(false);
+                };
+                (self.at, self.end) = next;
+                continue;
+            }
+            if id == ids::TEXTURE_PACK {
+                index.index_pack(&mut self.src, self.at, payload + size)?;
+                self.at = payload + size;
+                return Ok(true);
+            }
+            if self.descend && id & CONTAINER_BIT != 0 {
+                self.stack.push((payload + size, self.end));
+                (self.at, self.end) = (payload, payload + size);
+                continue;
+            }
+            self.at = payload + size;
+        }
+    }
+
+    /// Whether the walk saw the source to its end (the last [`step`](Self::step)
+    /// returned `false`).
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// The source, back: after the walk, [`TextureIndex::read`] takes it per call.
+    pub fn into_source(self) -> R {
+        self.src.into_source()
+    }
+}
+
 impl TextureIndex {
+    /// An index with nothing in it yet: the start of an [`Indexer`] walk.
+    pub fn empty() -> Self {
+        Self { packs: Vec::new(), by_hash: HashMap::new() }
+    }
+
     /// Walks `src` once and indexes every texture pack it finds. `descend` of `false`
     /// reads only the top-level chunks (see
     /// [`read_texture_packs_ranged_with`](super::read_texture_packs_ranged_with)).
     /// Nothing but metadata is read: the pixels stay on the source until [`read`](Self::read).
     pub fn build<R: Read + Seek>(src: &mut R, descend: bool) -> Result<Self> {
-        let file_len = src.seek(SeekFrom::End(0))?;
-        let mut src = Window::new(src, file_len);
+        let mut indexer = Indexer::new(src, descend)?;
         let mut index = Self { packs: Vec::new(), by_hash: HashMap::new() };
-        let mut at = 0;
-        let mut end = file_len;
-        // Walk the top level: every pack is a top-level chunk in the shipping bundles;
-        // with `descend`, nested containers are walked too, by recursion on a stack of
-        // (at, end) ranges so the window keeps its place in the file.
-        let mut stack: Vec<(u64, u64)> = Vec::new();
-        loop {
-            if at + HEADER > end {
-                let Some(next) = stack.pop() else {
-                    break;
-                };
-                (at, end) = next;
-                continue;
-            }
-            let (id, size) = src.header(at, end)?;
-            let payload = at + HEADER;
-            if size > end - payload {
-                let Some(next) = stack.pop() else {
-                    break;
-                };
-                (at, end) = next;
-                continue;
-            }
-            if id == ids::TEXTURE_PACK {
-                index.index_pack(&mut src, at, payload + size)?;
-                at = payload + size;
-                continue;
-            }
-            if descend && id & CONTAINER_BIT != 0 {
-                stack.push((payload + size, end));
-                (at, end) = (payload, payload + size);
-                continue;
-            }
-            at = payload + size;
-        }
+        while indexer.step(&mut index)? {}
         Ok(index)
     }
 

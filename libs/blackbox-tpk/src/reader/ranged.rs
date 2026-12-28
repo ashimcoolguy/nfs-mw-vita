@@ -150,6 +150,11 @@ impl<R: Read + Seek> Window<R> {
     }
 
     /// The chunk header at `at`: `(id, size)`. `limit` caps any refill.
+    /// The source, back: the window's read-ahead is dropped with it.
+    pub(super) fn into_source(self) -> R {
+        self.src
+    }
+
     pub(super) fn header(&mut self, at: u64, limit: u64) -> Result<(u32, u64)> {
         self.ensure(at, HEADER_LEN, limit)?;
         let from = (at - self.start) as usize;

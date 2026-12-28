@@ -10,6 +10,7 @@ use game_install::GameDir;
 use nfsmw_data::world::{SectionData, WorldIndex, load_section};
 
 use crate::drive::upload_tile;
+use bun::BunSource;
 use grey::drop_grey_groups;
 
 /// Free VRAM below which an unreferenced stream-bun texture is unloaded with its tile
@@ -23,6 +24,7 @@ const VRAM_LOW: usize = 8 * 1024 * 1024;
 /// this only guards against a pathological zone list loading dozens of quick tiles.
 pub(crate) const BATCH: usize = 6;
 
+mod bun;
 mod fill;
 mod grey;
 
@@ -62,26 +64,12 @@ pub struct TileStream {
     refs: HashMap<u32, usize>,
     /// This frame's streaming work, attributed to a frame-time spike by `take_work`.
     work: (usize, usize, usize),
-    /// The background reader of the stream bun, started on the first miss. It indexes
-    /// the bundle once, then serves every ordered hash with a direct read; its packs
-    /// are drained every frame, so the world colours in while it works.
-    bun_worker: Option<BunReader>,
+    /// The stream bun's texture source, opened on the first miss: its index is built
+    /// a few chunks per frame, then every wanted hash is read with one seek. See
+    /// [`BunSource`].
+    bun: Option<BunSource>,
 }
 
-/// The background reader of TRACKS/STREAML2RA.BUN: see [`TileStream::bun_worker`].
-struct BunReader {
-    orders: std::sync::mpsc::Sender<u32>,
-    packs: std::sync::mpsc::Receiver<blackbox_tpk::TexturePack>,
-    /// Hashes sent to the reader and not yet answered (found or missed).
-    outstanding: std::collections::HashSet<u32>,
-    /// The hashes the reader answered with a pack, noted before the pack is sent.
-    found: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
-    /// The hashes the reader looked up and missed: absent from the bundle.
-    missed: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
-    handle: std::thread::JoinHandle<()>,
-}
-
-/// One resident tile: its own GPU meshes and texture hashes, its scene contributions.
 struct Tile {
     /// The tile's own solid meshes to destroy on unload.
     meshes: Vec<MeshHandle>,
@@ -116,19 +104,6 @@ pub struct TileUnload {
     pub scene_count: usize,
 }
 
-/// A dropped stream joins its reader thread: a detached one keeps reading the memory
-/// card into a channel nobody drains.
-impl Drop for TileStream {
-    fn drop(&mut self) {
-        if let Some(reader) = self.bun_worker.take() {
-            // Dropping both ends ends the reader's loop: `recv` errs on a closed channel.
-            drop(reader.orders);
-            drop(reader.packs);
-            let _ = reader.handle.join();
-        }
-    }
-}
-
 impl TileStream {
     /// Opens the track and reads its shared sections once.
     pub fn open(backend: &mut dyn RenderBackend, dir: &GameDir, track: &str) -> Option<Self> {
@@ -148,7 +123,7 @@ impl TileStream {
             retries: HashMap::new(),
             dead: std::collections::HashSet::new(),
             work: (0, 0, 0),
-            bun_worker: None,
+            bun: None,
         };
         stream.load_shared(backend);
         Some(stream)

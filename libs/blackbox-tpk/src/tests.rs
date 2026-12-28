@@ -3,8 +3,8 @@ use blackbox_chunk::{PAD_BYTE, ids};
 use crate::info::InfoRecord;
 use crate::reader::read_compressed_texture;
 use crate::{
-    AlphaUsage, PixelFormat, TextureIndex, TexturePack, layout, read_texture_packs, read_texture_packs_filtered,
-    read_texture_packs_ranged, walk_texture_packs_ranged,
+    AlphaUsage, Indexer, PixelFormat, TextureIndex, TexturePack, layout, read_texture_packs,
+    read_texture_packs_filtered, read_texture_packs_ranged, walk_texture_packs_ranged,
 };
 
 const V5: &layout::PackLayout = layout::LAYOUTS[0];
@@ -323,6 +323,31 @@ fn index_reads_plain_and_compressed_packs_like_the_ranged_walk() {
     let compressed = compressed_pack(&sample_textures(), None);
     for file in [&plain, &compressed] {
         assert_index_reads_like_the_ranged_walk(file, true);
+    }
+}
+
+#[test]
+fn indexer_steps_to_the_same_index_as_build() {
+    for file in [plain_pack(&sample_textures(), None), compressed_pack(&sample_textures(), None)] {
+        let mut src = std::io::Cursor::new(&file);
+        let built = TextureIndex::build(&mut src, true).unwrap();
+        let mut indexer = Indexer::new(std::io::Cursor::new(&file), true).unwrap();
+        let mut stepped = TextureIndex::empty();
+        let mut steps = 0;
+        while indexer.step(&mut stepped).unwrap() {
+            steps += 1;
+        }
+        assert!(steps >= 1);
+        // Exhausted: further steps are a no-op.
+        assert!(!indexer.step(&mut stepped).unwrap());
+        let mut src = indexer.into_source();
+        for hash in built.hashes() {
+            assert!(stepped.contains(hash));
+            let a = built.read(&mut std::io::Cursor::new(&file), hash).unwrap().unwrap();
+            let b = stepped.read(&mut src, hash).unwrap().unwrap();
+            assert_eq!((a.name_hash, a.data), (b.name_hash, b.data));
+        }
+        assert_eq!(built.hashes().count(), stepped.hashes().count());
     }
 }
 
