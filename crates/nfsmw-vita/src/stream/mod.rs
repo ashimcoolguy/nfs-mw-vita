@@ -369,7 +369,8 @@ impl TileStream {
             // would paint it the clear colour (the black sky). Panoramas are the
             // background layer: they never write depth (the tunnel blob).
             let sky = solid.name.starts_with("SKY");
-            let backdrop = solid.name.starts_with("PAN_") || solid.name.starts_with("PANORAMA");
+            let backdrop =
+                solid.name.starts_with("PAN_") || solid.name.starts_with("PANORAMA") || solid.name.starts_with("SKY");
             if let Some(mesh) =
                 blackbox_scene::upload_solid(backend, solid, &lookup, if sky { Shading::Sky } else { Shading::Lit })
             {

@@ -168,7 +168,8 @@ fn upload_section(
         // the dome is 19 km across, the distance fog would paint it the clear colour.
         let sky = solid.name.starts_with("SKY");
         let shading = if sky { Shading::Sky } else { Shading::Lit };
-        let backdrop = solid.name.starts_with("PAN_") || solid.name.starts_with("PANORAMA");
+        let backdrop =
+            solid.name.starts_with("PAN_") || solid.name.starts_with("PANORAMA") || solid.name.starts_with("SKY");
         let upload = if placed_by_scenery {
             blackbox_scene::upload_solid(backend, solid, &lookup, shading)
         } else {
