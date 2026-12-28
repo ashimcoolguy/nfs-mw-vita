@@ -620,10 +620,14 @@ impl TileStream {
         })
     }
 
-    /// Squared distance from the tile centre to (x, y), for the nearest-first order.
+    /// Squared distance from (x, y) to the tile's bounding circle (0 inside it), for
+    /// the nearest-first order and the pressure radii. Measured to the circle, not
+    /// the centre: tile radii run from 38 m to 6.5 km, so the tile being driven on
+    /// can have a centre kilometres away — a centre-based radius unloaded the road
+    /// from under the car.
     fn distance_sq(&self, t: usize, x: f32, y: f32) -> f32 {
-        let c = self.index.sections[t].center;
-        (c[0] - x).powi(2) + (c[1] - y).powi(2)
+        let d = self.index.sections[t].distance_to(x, y);
+        d * d
     }
 
     /// Loads one tile: its textures, solids, scenery, collision packs and props.
