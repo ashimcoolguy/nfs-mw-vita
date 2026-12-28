@@ -180,9 +180,7 @@ fn upload_section(
     }
     // Every scenery instance the player view draws: its highest-detail solid with its
     // authored matrix, on the section's own meshes or the shared library.
-    let (placed, hidden) = place_scenery(data, &own, library, instances, pendings);
-    let total = data.scenery.iter().map(|s| s.instances.len()).sum::<usize>();
-    crate::log!("[NFSMW-VITA] section: {} solids, {placed}/{total} placed, {hidden} view-hidden", data.solids.len());
+    let _ = place_scenery(data, &own, library, instances, pendings);
 }
 
 /// The scene-side alias the tile stream calls: one tile's upload (textures it owns,

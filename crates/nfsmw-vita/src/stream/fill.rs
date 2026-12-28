@@ -71,7 +71,6 @@ impl TileStream {
             self.work.1 += 1;
             self.grey.insert(hash);
             greyed += 1;
-            crate::log!("[NFSMW-VITA]   grey fallback {hash:08X}");
         }
         if greyed > 0 {
             crate::log!("[NFSMW-VITA] {greyed} textures fell back to grey (the grey block on the map)");

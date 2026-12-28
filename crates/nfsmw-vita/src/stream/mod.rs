@@ -541,16 +541,26 @@ impl TileStream {
         /// meshes and textures in the GL pool, and the pool has no headroom for an
         /// unbounded drive.
         const MAX_RESIDENT: usize = 90;
+        /// VRAM below which streaming shrinks the resident radius: the GL pool ran to
+        /// 5 MiB free once — the driver thrashes, and the pool's low-water destruction
+        /// starts killing textures meshes still sample (the white buildings).
+        const VRAM_PRESSURE: usize = 16 * 1024 * 1024;
+        /// The resident radius under VRAM pressure, metres: tiles beyond it unload
+        /// even though the zone list wants them — the pool cannot hold the whole
+        /// two-kilometre radius on top of the library.
+        const PRESSURE_RADIUS: f32 = 900.0;
         let wanted_list = self.zone_sections(x, y);
         let wanted: std::collections::HashSet<usize> = wanted_list.iter().copied().collect();
         let max_wanted = wanted_list.iter().map(|&t| self.distance_sq(t, x, y)).fold(0.0f32, f32::max).sqrt();
-        let pressure = pressure || self.resident.len() > MAX_RESIDENT;
-        let keep_sq = if pressure { 0.0 } else { (max_wanted + 250.0) * (max_wanted + 250.0) };
+        let vram_free = unsafe { crate::sys::vglMemFree(0) };
+        let pressure = pressure || self.resident.len() > MAX_RESIDENT || vram_free < VRAM_PRESSURE;
+        let keep_sq =
+            if pressure { PRESSURE_RADIUS * PRESSURE_RADIUS } else { (max_wanted + 250.0) * (max_wanted + 250.0) };
         let mut stale: Vec<usize> = self
             .resident
             .keys()
             .copied()
-            .filter(|&t| !wanted.contains(&t) && self.distance_sq(t, x, y) > keep_sq)
+            .filter(|&t| (!wanted.contains(&t) || vram_free < VRAM_PRESSURE) && self.distance_sq(t, x, y) > keep_sq)
             .collect();
         stale.sort_by(|&a, &b| {
             let da = self.distance_sq(a, x, y);
@@ -566,7 +576,7 @@ impl TileStream {
         // baked into the meshes redirect to them). Once the VRAM pool runs low, one
         // nothing references goes too: the index re-reads it in a frame when a tile
         // wants it back, against a missing object while the pool is empty.
-        let vram_low = unsafe { crate::sys::vglMemFree(0) } < VRAM_LOW;
+        let vram_low = vram_free < VRAM_LOW;
         for hash in &tile.used {
             let Some(count) = self.refs.get_mut(hash) else {
                 continue;

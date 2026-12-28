@@ -121,6 +121,7 @@ fn main() {
     let mut pad = SceCtrlData::default();
     let mut frame_count: u64 = 0;
     let mut last_us: u64 = unsafe { sceKernelGetSystemTimeWide() };
+    let mut last_hitch_log_us: u64 = 0;
     let mut frame_seconds: f32 = 1.0 / 60.0;
 
     // Garage camera orbit parameters (Z-up: XY ground plane in car space, rendered as world z-up).
@@ -364,7 +365,10 @@ fn main() {
         let dt_us = now_us.saturating_sub(last_us);
         last_us = now_us;
         frame_seconds = (dt_us as f32 / 1.0e6).clamp(1.0 / 240.0, 1.0 / 15.0);
-        if dt_us > 50_000 && drive.is_some() {
+        // Rate-limited: a line costs ~20 ms of card time, so logging every over-50 ms
+        // frame pushed the next frame over 50 ms too — a self-sustaining hitch loop.
+        if dt_us > 50_000 && drive.is_some() && now_us.saturating_sub(last_hitch_log_us) > 2_000_000 {
+            last_hitch_log_us = now_us;
             let work = tiles.as_mut().map_or((0, 0, 0, 0), TileStream::take_work);
             let (tiles_loaded, uploads, bun, lib) = work;
             crate::log!(
