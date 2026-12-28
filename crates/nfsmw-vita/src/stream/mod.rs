@@ -64,6 +64,8 @@ pub struct TileStream {
     refs: HashMap<u32, usize>,
     /// This frame's streaming work, attributed to a frame-time spike by `take_work`.
     work: (usize, usize, usize),
+    /// Stream-bun textures uploaded since the spawn, for the Frame log's pacing.
+    bun_uploaded: usize,
     /// The stream bun's texture source, opened on the first miss: its index is built
     /// a few chunks per frame, then every wanted hash is read with one seek. See
     /// [`BunSource`].
@@ -123,6 +125,7 @@ impl TileStream {
             retries: HashMap::new(),
             dead: std::collections::HashSet::new(),
             work: (0, 0, 0),
+            bun_uploaded: 0,
             bun: None,
         };
         stream.load_shared(backend);
@@ -210,6 +213,12 @@ impl TileStream {
     /// and reset once per frame; a hitch log names its cause.
     pub fn take_work(&mut self) -> (usize, usize, usize) {
         std::mem::take(&mut self.work)
+    }
+
+    /// Stream-bun textures uploaded since the spawn: the Frame log tracks the world's
+    /// colouring pace with it.
+    pub fn bun_uploaded(&self) -> usize {
+        self.bun_uploaded
     }
 
     /// The total texture reference count (a leak shows as endless growth).

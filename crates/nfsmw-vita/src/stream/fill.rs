@@ -213,6 +213,7 @@ impl TileStream {
         self.materials.insert(hash, (handle, blend));
         self.bought.insert(hash, ());
         self.work.2 += 1;
+        self.bun_uploaded += 1;
         self.grey.remove(&hash);
         *uploaded += 1;
         true

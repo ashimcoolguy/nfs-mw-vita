@@ -381,7 +381,7 @@ fn main() {
                     let p = state.car.position();
                     let under = ground.road_y(p.x, p.z, p.y + 5.0);
                     format!(
-                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?} inst={inst} drawn={drawn} tiles={tiles} refs={refs} heap_used={heap_u}M heap_free={heap_f}M vram={vram}M ram={ram}M",
+                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?} inst={inst} drawn={drawn} tiles={tiles} refs={refs} bun={bun_up} heap_used={heap_u}M heap_free={heap_f}M vram={vram}M ram={ram}M",
                         p.x,
                         p.y,
                         p.z,
@@ -389,6 +389,7 @@ fn main() {
                         inst = world_instances.len(),
                         tiles = tiles.as_ref().map_or(0, |s| s.resident_count()),
                         refs = tiles.as_ref().map_or(0, |s| s.ref_count()),
+                        bun_up = tiles.as_ref().map_or(0, |s| s.bun_uploaded()),
                         drawn = crate::backend::last_frame_drawn(),
                         heap_u = unsafe { crate::sys::mallinfo().uordblks / 1024 / 1024 },
                         heap_f = unsafe { crate::sys::mallinfo().fordblks / 1024 / 1024 },
