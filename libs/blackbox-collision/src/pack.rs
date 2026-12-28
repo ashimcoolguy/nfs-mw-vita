@@ -85,15 +85,21 @@ impl CollisionPack {
     /// instance's article gets it in its flags, so queries with that exclusion bit skip them.
     pub fn apply_group_exclusion(&mut self) {
         for inst in &mut self.instances {
-            if inst.group == 0 {
-                continue;
-            }
             let Some(article) = self.articles.get_mut(usize::from(inst.article)) else { continue };
-            if article.strips.is_empty() {
-                inst.flags |= u16::from(GROUP_EXCLUSION);
-            }
-            for b in &mut article.barriers {
-                b.flags |= GROUP_EXCLUSION;
+            // Barrier-only articles with no surface table are the smackable props'
+            // authored barriers (dumpsters, barrels): the original's prop system
+            // answers for them, not the walls. The full port's prop world marks
+            // them movable; here nothing knocks them over, so exclude them like
+            // grouped barriers or the car meets an invisible wall (the yellow
+            // bins of the highway median).
+            let prop_barriers = article.strips.is_empty() && article.surfaces.iter().all(|&h| h == 0);
+            if inst.group != 0 || prop_barriers {
+                if article.strips.is_empty() {
+                    inst.flags |= u16::from(GROUP_EXCLUSION);
+                }
+                for b in &mut article.barriers {
+                    b.flags |= GROUP_EXCLUSION;
+                }
             }
         }
     }
