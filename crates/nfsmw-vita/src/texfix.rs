@@ -57,6 +57,11 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
     // The world shader of the original multiplies the texture by 2 times the light;
     // the fixed-function pipeline only offers texture times light, so the pictures go
     // up with their colour blocks scaled by 2 (see blackbox-tpk::gain).
+    // A chain that stops above 1x1 (grass 256x1024 ships 6 of its 11 levels) is not
+    // mipmap-complete: vitaGL rejects the filter, the texture drew with one level and
+    // no minification — the distant streaks. The missing tail is synthesized: decode
+    // the last shipped level, halve it down to 1x1, re-encode each tail level.
+    let full = blackbox_tpk::full_mip_count(t.width, t.height);
     let mut mips: Vec<Vec<u8>> = Vec::new();
     for level in 0..t.mip_levels {
         let Some(mut data) = t.mip(level).map(<[u8]>::to_vec) else { break };
@@ -68,15 +73,34 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
             break;
         }
     }
+    if mips.len() < full as usize {
+        let format = match format {
+            PixelFormat::Bc1 => blackbox_tpk::PixelFormat::Dxt1,
+            PixelFormat::Bc2 => blackbox_tpk::PixelFormat::Dxt3,
+            _ => return None,
+        };
+        let last = mips.len() - 1;
+        let level_no = last as u32;
+        let (w, h) = ((t.width >> level_no).max(1), (t.height >> level_no).max(1));
+        if let Some(last_rgba) = blackbox_tpk::decode_mip_rgba8(t, level_no) {
+            // Undo the 2x gain before averaging: the synthesized tail comes back up
+            // through the same pipeline, and a doubled average doubles again.
+            let mut level = blackbox_tpk::Level { width: w, height: h, rgba: last_rgba };
+            for p in level.rgba.as_chunks_mut::<4>().0 {
+                for c in &mut p[..3] {
+                    *c = (*c).saturating_div(2);
+                }
+            }
+            while level.width > 1 || level.height > 1 {
+                level = blackbox_tpk::halve(&level);
+                let Some(mut bytes) = blackbox_tpk::encode_level(format, &level) else { break };
+                blackbox_tpk::scale_dxt_colour(t.format, &mut bytes, 200);
+                mips.push(bytes);
+            }
+        }
+    }
     if mips.is_empty() {
         return None;
-    }
-    if mips.len() > 1 {
-        let last = mips.len() - 1;
-        let tiny = (t.width >> last).max(1) == 1 && (t.height >> last).max(1) == 1;
-        if !tiny {
-            mips.truncate(1);
-        }
     }
     let refs: Vec<&[u8]> = mips.iter().map(|m| &m[..]).collect();
     Some(backend.create_texture(&TextureDesc { label: &t.name, width: t.width, height: t.height, format, mips: refs }))

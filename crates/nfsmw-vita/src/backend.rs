@@ -497,7 +497,9 @@ impl RenderBackend for VitaGlBackend {
                                 let resolved = actual_handle.is_some();
                                 let hidden_now = actual_handle.is_some_and(|h| self.hidden.contains(&(h.raw() as u32)));
                                 let redirected = draw.texture.and_then(|h| self.redirects.get(&h).copied());
-                                let dim = actual_handle.and_then(|h| self.textures.get(h.raw()).and_then(|t| t.as_ref())).map(|t| (t.width, t.height));
+                                let dim = actual_handle
+                                    .and_then(|h| self.textures.get(h.raw()).and_then(|t| t.as_ref()))
+                                    .map(|t| (t.width, t.height));
                                 crate::log!(
                                     "[NFSMW-VITA] sky draw: baked={:?} resolved={resolved} redirected={:?} hidden={hidden_now} dim={:?} blend_baked={:?} glerr={}",
                                     draw.texture.map(|h| h.raw()),
