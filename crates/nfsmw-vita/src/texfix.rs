@@ -76,13 +76,14 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
     // vitaGL sizes every level > 0 off the texture's stored chain: each one
     // reallocates the CDRAM block and re-copies the chain. A realloc that fails under
     // VRAM pressure falls into a NULL memcpy inside vitaGL and corrupts the heap
-    // (random crashes mid-drive). Multi-level uploads therefore require headroom for
-    // the doubled chain; tight VRAM goes back to the lone top level. Set
-    // MW_MIP_TAIL=1 to also synthesize the missing tail levels.
+    // (random crashes mid-drive). The chains also cost ~35% more pool than a lone
+    // level, and thousands of small textures each passing a per-texture check drained
+    // the pool together. One pool-wide line decides instead: with a third of the pool
+    // free every upload takes its full shipped chain, below it every upload is the
+    // lone top level. Set MW_MIP_TAIL=1 to also synthesize the missing tail levels.
+    const MIP_LINE: usize = 32 * 1024 * 1024;
     let tail = std::env::var("MW_MIP_TAIL").as_deref() == Ok("1");
-    let chain: usize = mips.iter().map(|m| m.len()).sum();
-    let headroom = 2 * chain + 4 * 1024 * 1024;
-    let fits = chain < 1024 * 1024 || unsafe { crate::sys::vglMemFree(0) } >= headroom;
+    let fits = unsafe { crate::sys::vglMemFree(0) } >= MIP_LINE;
     if !fits || (mips.len() < full as usize && !tail) {
         mips.truncate(1);
     }
