@@ -374,6 +374,19 @@ impl TileStream {
             if let Some(mesh) =
                 blackbox_scene::upload_solid(backend, solid, &lookup, if sky { Shading::Sky } else { Shading::Lit })
             {
+                if sky {
+                    static SKY_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !SKY_UP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let draws = blackbox_scene::solid_mesh(solid, &lookup, Shading::Sky);
+                        crate::log!(
+                            "[NFSMW-VITA] sky upload {}: draws={} shadings={:?} tex={:?}",
+                            solid.name,
+                            draws.len(),
+                            draws.iter().map(|d| format!("{:?}", d.shading)).collect::<Vec<_>>(),
+                            draws.iter().map(|d| d.texture.map(|t| t.raw())).collect::<Vec<_>>()
+                        );
+                    }
+                }
                 backend.set_backdrop(mesh, backdrop);
                 self.library.insert(solid.name_hash, mesh);
                 landed.push((solid.name_hash, mesh));
