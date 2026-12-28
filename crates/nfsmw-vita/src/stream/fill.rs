@@ -1,48 +1,54 @@
-//! Resolving a wanted texture hash: the Y0 pool, the global bundles, then the stream
-//! bun through its index. Split out of `mod.rs` to keep both files small.
+//! Resolving a wanted texture hash: a grey stand-in first, then the bundles' indexes
+//! through the frame budget. Split out of `mod.rs` to keep both files small.
 
 use std::collections::HashMap;
 
 use blackbox_gfx::{BlendMode, RenderBackend};
 
-use super::{BunSource, TileStream};
+use super::{BundleSource, TileStream};
 
-/// Time one frame gives to the stream bun: advancing its index, reading a texture by
-/// hash, uploading it. The spawn's 900 textures go through ~40 frames this way instead
-/// of one 53 s frame; the world colours in within a second or two of driving.
+/// The bundles a wanted hash is read from, read-priority order: the global bundles
+/// (small, they hold the Y0 pool and the world hashes) before the stream bundle, which
+/// covers everything the tiles ask for while driving.
+const SOURCES: [&str; 3] = ["GLOBAL/GLOBALB.BUN", "GLOBAL/InGameA.bun", "TRACKS/STREAML2RA.BUN"];
+
+/// Where the bundles' index caches live, beside the log.
+const CACHE_DIR: &str = "ux0:data/nfsmw";
+
+/// Time one frame gives to streaming: reading textures by hash, uploading them. The
+/// spawn's ~1000 textures go through hundreds of frames this way instead of one 40 s
+/// frame.
 const UPLOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
 
-/// Upload attempts a stream-bun texture gets before it is left grey. Each failed one
-/// costs a card read, so the cap keeps a texture that does not fit from re-reading
-/// the bundle every frame.
+/// The budget while a large burst waits (the spawn's grey map): the car stands still
+/// then, and colouring at the normal pace reads as broken. Doubled here, back to
+/// normal once the burst is served.
+const BURST_BUDGET: std::time::Duration = std::time::Duration::from_millis(24);
+
+/// Pending hashes above which the burst budget applies.
+const BURST: usize = 64;
+
+/// Time one frame gives to the index walks, before the uploads take the rest.
+const WALK_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Upload attempts a texture gets before it is left grey. Each failed one costs a
+/// card read, so the cap keeps a texture that does not fit from re-reading the bundle
+/// every frame.
 const MAX_RETRIES: usize = 8;
 
 impl TileStream {
-    /// Uploads the wanted hashes still missing: the global bundles (cached in memory —
-    /// whole-file card reads per tile were the big hitches), then a grey fallback, then
-    /// the stream bun, which covers the Y0 pool section as well. Until `poll_bun`
-    /// resolves a hash, its hidden grey stand-in draws nothing.
+    /// Records the wanted hashes still missing and covers them with grey stand-ins:
+    /// hidden textures the meshes bake, which [`poll_bun`](Self::poll_bun) redirects
+    /// to the real thing once a bundle's index yields it. No bundle is read here — a
+    /// whole-file card read in a tile frame was the spawn's 40 s hitch.
     pub(super) fn fill_missing(&mut self, backend: &mut dyn RenderBackend, wanted: &HashMap<u32, ()>) {
         let missing: std::collections::HashSet<u32> =
-            wanted.keys().filter(|h| !self.materials.contains_key(h)).copied().collect();
+            wanted.keys().filter(|h| !self.materials.contains_key(h) && !self.dead.contains(h)).copied().collect();
         if missing.is_empty() {
             return;
         }
-        self.fill_from_bun(backend, &missing, "GLOBAL/GLOBALB.BUN");
-        // InGameA.bun carries five world hashes GLOBALB and the pool lack (the grey
-        // objects on the map); the sixth is generated at runtime, no file has it.
-        self.fill_from_bun(backend, &missing, "GLOBAL/InGameA.bun");
-        // Everything else is read from TRACKS/STREAML2RA.BUN (the stream bun: half a
-        // gigabyte, read by its index in `poll_bun`); meanwhile a grey stand-in shows
-        // and is redirected to the real texture once read. Hashes the index proved
-        // absent never come back.
         for &hash in missing.iter() {
-            if !self.materials.contains_key(&hash) && !self.dead.contains(&hash) {
-                self.pending.insert(hash, ());
-            }
-        }
-        if self.bun.is_none() && !self.pending.is_empty() {
-            self.open_bun();
+            self.pending.insert(hash, ());
         }
         let grey = [0x50u8; 4 * 4 * 4];
         let mut greyed = 0usize;
@@ -72,91 +78,37 @@ impl TileStream {
         }
     }
 
-    /// Uploads `tex` as the material for `hash`, redirecting any handle the meshes
-    /// already baked (a grey stand-in from an earlier pass that found nothing) to the
-    /// real texture — replacing the entry alone would strand those meshes on grey.
-    fn insert_material(&mut self, backend: &mut dyn RenderBackend, hash: u32, tex: &blackbox_tpk::Texture) -> bool {
-        let Some(handle) = crate::texfix::upload(backend, tex) else {
-            return false;
-        };
-        let blend = blackbox_scene::blend_mode(Some(tex));
-        // The real texture's alpha behaviour drives the draw even for meshes already
-        // baked against the grey stand-in's `Opaque` (shadow decals, cut-out foliage).
-        backend.set_texture_blend(handle, blend);
-        if let Some((old, _)) = self.materials.get(&hash).copied().filter(|&(old, _)| old != handle) {
-            backend.redirect_texture(old, Some(handle));
-        }
-        self.materials.insert(hash, (handle, blend));
-        self.work.1 += 1;
-        true
-    }
-
-    /// Uploads the missing hashes a global bundle carries (GLOBALB.BUN, InGameA.bun).
-    /// The bundle bytes are cached after the first read: re-reading multi-megabyte files
-    /// off the memory card on every tile load was a multi-second hitch on hardware.
-    fn fill_from_bun(&mut self, backend: &mut dyn RenderBackend, missing: &std::collections::HashSet<u32>, rel: &str) {
-        let still: std::collections::HashSet<u32> =
-            missing.iter().filter(|h| !self.materials.contains_key(h)).copied().collect();
-        if still.is_empty() {
-            return;
-        }
-        let bytes = if let Some(cached) = self.bundle_cache.get(rel) {
-            std::sync::Arc::clone(cached)
-        } else {
-            let Ok(bytes) = std::fs::read(self.dir.root().join(rel)) else {
-                return;
-            };
-            let bytes = std::sync::Arc::new(bytes);
-            self.bundle_cache.insert(rel.to_owned(), std::sync::Arc::clone(&bytes));
-            bytes
-        };
-        if let Ok(packs) = blackbox_tpk::read_texture_packs_filtered(&bytes[..], |h| still.contains(&h)) {
-            let mut n = 0;
-            for tex in packs.into_iter().flat_map(|p| p.textures) {
-                if self.insert_material(backend, tex.name_hash, &tex) {
-                    n += 1;
-                }
-            }
-            if n > 0 {
-                crate::log!("[NFSMW-VITA] {rel} uploaded {n} textures");
-            }
-        }
-    }
-
-    /// Opens the stream bun as a texture source and starts indexing it (or restores
-    /// the cached index); the work proceeds in [`poll_bun`](Self::poll_bun). Nothing
-    /// is read here.
-    fn open_bun(&mut self) {
-        self.bun =
-            BunSource::open(&self.dir.root().join("TRACKS/STREAML2RA.BUN"), std::path::Path::new("ux0:data/nfsmw"));
-    }
-
-    /// Gives the frame's budget to the stream bun: first its index (a few chunk
-    /// headers per frame), then the pending textures — each read by hash with one
-    /// seek and uploaded, its grey stand-in redirected to it (the meshes keep their
-    /// baked handles, the backend draws through [`RenderBackend::redirect_texture`]).
-    /// Hashes whose packs are indexed already upload while the walk continues, so the
-    /// world colours in during it; a hash the complete index does not hold is retired
-    /// for good. Called once per frame.
+    /// Gives the frame's budget to streaming: first one index walk (the small global
+    /// bundles finish before the stream bun's long one), then the pending textures —
+    /// each read by hash with one seek and uploaded, its grey stand-in redirected to
+    /// it (the meshes keep their baked handles, the backend draws through
+    /// [`RenderBackend::redirect_texture`]). Hashes whose packs are indexed already
+    /// upload while the walks continue, so the world colours in during them; a hash
+    /// no complete index holds is retired for good. Called once per frame.
     pub fn poll_bun(&mut self, backend: &mut dyn RenderBackend) {
-        if self.bun.is_none() && !self.pending.is_empty() {
-            self.open_bun();
+        if self.sources.len() < SOURCES.len() && !self.pending.is_empty() {
+            self.open_sources();
         }
-        if self.bun.is_none() {
+        if self.sources.is_empty() {
             return;
         }
-        // A time box, not a drain: the index walk and the uploads share it, so a frame
-        // neither stalls on the walk nor uploads a thousand textures at once.
-        let deadline = std::time::Instant::now() + UPLOAD_BUDGET;
-        let _ = self.bun.as_mut().is_some_and(|bun| bun.advance_index(deadline));
+        let now = std::time::Instant::now();
+        for source in self.sources.iter_mut() {
+            if source.index_ready() {
+                continue;
+            }
+            let _ = source.advance_index(now + WALK_BUDGET);
+            break;
+        }
+        let deadline = now + if self.pending.len() > BURST { BURST_BUDGET } else { UPLOAD_BUDGET };
         let mut uploaded = 0usize;
         while std::time::Instant::now() < deadline && self.upload_next(backend, &mut uploaded) {}
-        // Hashes the finished index has no entry for: nothing will ever bring them.
-        if !self.bun.as_ref().is_some_and(|bun| bun.index_ready()) {
+        // Hashes every finished index lacks: nothing will ever bring them.
+        if self.sources.len() < SOURCES.len() || self.sources.iter().any(|s| !s.index_ready()) {
             return;
         }
-        let Some(bun) = self.bun.as_ref() else { return };
-        let missed: Vec<u32> = self.pending.keys().copied().filter(|h| bun.missed(*h)).collect();
+        let missed: Vec<u32> =
+            self.pending.keys().copied().filter(|h| self.sources.iter().all(|s| s.missed(*h))).collect();
         if missed.is_empty() {
             return;
         }
@@ -164,17 +116,41 @@ impl TileStream {
             self.pending.remove(&hash);
             self.dead.insert(hash);
         }
-        crate::log!("[NFSMW-VITA] bun: {} hashes not in bundle, retired", missed.len());
+        crate::log!("[NFSMW-VITA] bun: {} hashes not in any bundle, retired", missed.len());
     }
 
-    /// Reads and uploads the next pending texture whose pack the index holds already:
-    /// a hash whose pack is not indexed yet is skipped, not waited on, so the walk is
-    /// never blocked by it. `false` when none is left or a retry is due next frame.
+    /// Opens the bundles' sources: cached indexes restore at once, walks start here.
+    /// Re-run every frame until all three exist, so a transient open failure retries.
+    fn open_sources(&mut self) {
+        for rel in SOURCES {
+            if self.sources.iter().any(|s| s.is(rel)) {
+                continue;
+            }
+            if let Some(source) = BundleSource::open(rel, self.dir.root(), std::path::Path::new(CACHE_DIR)) {
+                self.sources.push(source);
+            }
+        }
+    }
+
+    /// Reads and uploads the next pending texture whose pack an index holds already: a
+    /// hash whose pack is not indexed yet is skipped, not waited on, so a walk never
+    /// blocks the queue. The sources go in read-priority order. `false` when none is
+    /// left or a retry is due next frame.
     fn upload_next(&mut self, backend: &mut dyn RenderBackend, uploaded: &mut usize) -> bool {
-        let Some(&hash) = self.pending.keys().find(|h| self.bun.as_ref().is_some_and(|bun| bun.contains(**h))) else {
+        let mut pick: Option<(usize, u32)> = None;
+        for (i, source) in self.sources.iter().enumerate() {
+            if !source.index_ready() {
+                continue;
+            }
+            if let Some(&hash) = self.pending.keys().find(|h| source.contains(**h)) {
+                pick = Some((i, hash));
+                break;
+            }
+        }
+        let Some((i, hash)) = pick else {
             return false;
         };
-        let Some(tex) = self.bun.as_mut().and_then(|bun| bun.read(hash)) else {
+        let Some(tex) = self.sources[i].read(hash) else {
             // The index holds the hash but the read failed (a card read error): retry
             // within the cap, then leave it grey for good.
             let tries = self.retries.entry(hash).or_insert(0);
@@ -207,7 +183,7 @@ impl TileStream {
         self.retries.remove(&hash);
         let blend = blackbox_scene::blend_mode(Some(&tex));
         // The real texture's alpha behaviour drives the draw even for meshes baked
-        // against the grey stand-in's `Opaque` (cut-out foliage), as insert_material.
+        // against the grey stand-in's `Opaque` (cut-out foliage).
         backend.set_texture_blend(handle, blend);
         backend.redirect_texture(old, Some(handle));
         self.materials.insert(hash, (handle, blend));

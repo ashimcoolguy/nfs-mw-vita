@@ -1,18 +1,23 @@
-//! TRACKS/STREAML2RA.BUN as the stream's texture source: indexed a few chunks per
-//! frame on the frame thread, then read by hash with one seek. Split out of
-//! `mod.rs` to keep both files small.
+//! The bundles' texture indexes: GLOBALB.BUN and InGameA.bun for the Y0 pool and the
+//! world hashes, TRACKS/STREAML2RA.BUN for everything the tiles ask while driving.
+//! Each index is built a few chunk headers per frame on the frame thread, then read by
+//! hash with one seek. Split out of `mod.rs` to keep both files small.
 
 use std::io::Seek;
 
-/// TRACKS/STREAML2RA.BUN as a texture source: the bundle's [`TextureIndex`] and the
-/// file it reads from. The index is built by [`Indexer::step`] a few chunks per frame
-/// (the walk is ~12 000 header reads, some twenty seconds on a memory card) — once
-/// per install, since it is cached beside the log; hashes whose packs are already
-/// indexed read while the walk continues. Everything runs on the frame thread: with a
-/// reader thread reading the bundle beside `load_tile`, Vita3K crashed in newlib's fd
-/// table (`__vita_fd_grab`) within seconds of the spawn, and the hardware log showed
+/// One bundle as a texture source: its [`TextureIndex`] and the file the pixels are
+/// read from. The index is built by [`Indexer::step`] a few chunks per frame (the walk
+/// of the stream bundle is ~12 000 header reads, some twenty seconds on a memory
+/// card) — once per install, since it is cached beside the log; hashes whose packs are
+/// already indexed read while the walk continues. Everything runs on the frame thread:
+/// with a reader thread reading a bundle beside `load_tile`, Vita3K crashed in newlib's
+/// fd table (`__vita_fd_grab`) within seconds of the spawn, and the hardware log showed
 /// the same signature.
-pub(super) struct BunSource {
+pub(super) struct BundleSource {
+    /// The bundle's path inside the install, for identity in logs.
+    name: String,
+    /// The same path as [`SOURCES`](super::SOURCES) names it, for identity checks.
+    rel: &'static str,
     file: std::fs::File,
     indexer: Option<blackbox_tpk::Indexer<std::fs::File>>,
     index: blackbox_tpk::TextureIndex,
@@ -21,25 +26,26 @@ pub(super) struct BunSource {
     cache_path: Option<std::path::PathBuf>,
 }
 
-impl BunSource {
-    /// Opens the bundle as a texture source: a cached index when one exists for this
+impl BundleSource {
+    /// Opens a bundle as a texture source: a cached index when one exists for this
     /// bundle's length, otherwise the walk starts and its result is cached for the
     /// next runs. The cache is keyed by the bundle's length, the cheapest stable
     /// identity of a shipping file.
-    pub(super) fn open(bun: &std::path::Path, cache_dir: &std::path::Path) -> Option<Self> {
-        let file = std::fs::File::open(bun).ok()?;
+    pub(super) fn open(rel: &'static str, install: &std::path::Path, cache_dir: &std::path::Path) -> Option<Self> {
+        let bun = install.join(rel);
+        let name = bun.file_stem()?.to_str()?.to_owned();
+        let file = std::fs::File::open(&bun).ok()?;
         let len = file.metadata().ok()?.len();
-        let cache_path = cache_dir.join(format!("{}-{len}.idx", bun.file_stem()?.to_str()?));
+        let cache_path = cache_dir.join(format!("{name}-{len}.idx"));
         if let Some(index) = restore_cache(&cache_path) {
-            crate::log!("[NFSMW-VITA] bun index: restored from cache, {} textures", index.hashes().count());
-            return Some(Self { file, indexer: None, index, indexed: true, cache_path: None });
+            crate::log!("[NFSMW-VITA] index {name}: restored from cache, {} textures", index.hashes().count());
+            return Some(Self { name, rel, file, indexer: None, index, indexed: true, cache_path: None });
         }
-        crate::log!(
-            "[NFSMW-VITA] bun index: walking {} ({len} bytes)",
-            bun.file_name().and_then(|n| n.to_str()).unwrap_or("stream bundle")
-        );
+        crate::log!("[NFSMW-VITA] index {name}: walking ({len} bytes)");
         let indexer = blackbox_tpk::Indexer::new(std::fs::File::open(bun).ok()?, false).ok()?;
         Some(Self {
+            name,
+            rel,
             file,
             indexer: Some(indexer),
             index: blackbox_tpk::TextureIndex::empty(),
@@ -59,7 +65,7 @@ impl BunSource {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(why) => {
-                    crate::log!("[NFSMW-VITA] bun index failed: {why}");
+                    crate::log!("[NFSMW-VITA] index {} failed: {why}", self.name);
                     failed = true;
                     break;
                 }
@@ -70,7 +76,8 @@ impl BunSource {
             // still read, the rest wait for good.
             self.indexed = true;
             crate::log!(
-                "[NFSMW-VITA] bun index: {} textures indexed, {} KiB of heap",
+                "[NFSMW-VITA] index {}: {} textures indexed, {} KiB of heap",
+                self.name,
                 self.index.hashes().count(),
                 self.index.heap_bytes() >> 10
             );
@@ -87,11 +94,11 @@ impl BunSource {
         let Some(path) = self.cache_path.take() else { return };
         let mut bytes = Vec::with_capacity(self.index.heap_bytes() + 64);
         if let Err(why) = self.index.to_writer(&mut bytes) {
-            crate::log!("[NFSMW-VITA] bun index cache failed: {why}");
+            crate::log!("[NFSMW-VITA] index {} cache failed: {why}", self.name);
             return;
         }
         if let Err(why) = std::fs::write(&path, &bytes) {
-            crate::log!("[NFSMW-VITA] bun index cache failed: {why}");
+            crate::log!("[NFSMW-VITA] index {} cache failed: {why}", self.name);
         }
     }
 
@@ -101,10 +108,15 @@ impl BunSource {
         match self.index.read(&mut self.file, hash) {
             Ok(tex) => tex,
             Err(why) => {
-                crate::log!("[NFSMW-VITA] bun read: {hash:08X} failed: {why}");
+                crate::log!("[NFSMW-VITA] index {}: read {hash:08X} failed: {why}", self.name);
                 None
             }
         }
+    }
+
+    /// Whether this source was opened for `rel`.
+    pub(super) fn is(&self, rel: &str) -> bool {
+        self.rel == rel
     }
 
     /// Whether the index holds `hash`: packs indexed so far answer already, so the

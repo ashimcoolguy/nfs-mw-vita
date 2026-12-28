@@ -10,7 +10,7 @@ use game_install::GameDir;
 use nfsmw_data::world::{SectionData, WorldIndex, load_section};
 
 use crate::drive::upload_tile;
-use bun::BunSource;
+use bun::BundleSource;
 use grey::drop_grey_groups;
 
 /// Free VRAM below which an unreferenced stream-bun texture is unloaded with its tile
@@ -43,9 +43,6 @@ pub struct TileStream {
     pub shared_instances: Vec<Instance>,
     /// The resident tiles, keyed by section index.
     resident: HashMap<usize, Tile>,
-    /// The global bundles' bytes (GLOBALB.BUN, InGameA.bun), read once. Re-reading them
-    /// off the memory card on every tile load was a multi-second hitch on hardware.
-    bundle_cache: HashMap<String, std::sync::Arc<Vec<u8>>>,
     /// Hashes resolved out of TRACKS/STREAML2RA.BUN. They stay resident for the whole
     /// drive: the grey stand-ins baked into the meshes redirect to them, so a tile's
     /// unload must not destroy them.
@@ -66,10 +63,10 @@ pub struct TileStream {
     work: (usize, usize, usize),
     /// Stream-bun textures uploaded since the spawn, for the Frame log's pacing.
     bun_uploaded: usize,
-    /// The stream bun's texture source, opened on the first miss: its index is built
-    /// a few chunks per frame, then every wanted hash is read with one seek. See
-    /// [`BunSource`].
-    bun: Option<BunSource>,
+    /// The bundles' texture sources, read-priority order (the global bundles first,
+    /// the stream bun last): each index is built or restored a few chunks per frame,
+    /// then every wanted hash is read with one seek. See [`BundleSource`].
+    sources: Vec<BundleSource>,
 }
 
 struct Tile {
@@ -118,7 +115,6 @@ impl TileStream {
             library: HashMap::new(),
             shared_instances: Vec::new(),
             resident: HashMap::new(),
-            bundle_cache: HashMap::new(),
             refs: HashMap::new(),
             bought: HashMap::new(),
             pending: HashMap::new(),
@@ -126,7 +122,7 @@ impl TileStream {
             dead: std::collections::HashSet::new(),
             work: (0, 0, 0),
             bun_uploaded: 0,
-            bun: None,
+            sources: Vec::new(),
         };
         stream.load_shared(backend);
         Some(stream)
