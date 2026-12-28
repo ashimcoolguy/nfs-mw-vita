@@ -17,8 +17,21 @@ use crate::sys;
 
 /// Draw calls issued during the last `render` (the distance cull's effect shows here).
 static DRAWN: AtomicUsize = AtomicUsize::new(0);
+static BACKDROPS: AtomicUsize = AtomicUsize::new(0);
+static BACKDROP_DRAWS: AtomicUsize = AtomicUsize::new(0);
 
 /// The last frame's draw-call count, for diagnostics logging.
+/// Instances drawn in the backdrop pass last frame (sky domes, panoramas): 0 means
+/// the background layer never rendered and the screen shows the clear colour.
+pub fn last_frame_backdrops() -> usize {
+    BACKDROPS.load(Ordering::Relaxed)
+}
+
+/// Draw calls issued in the backdrop pass last frame.
+pub fn last_frame_backdrop_draws() -> usize {
+    BACKDROP_DRAWS.load(Ordering::Relaxed)
+}
+
 pub fn last_frame_drawn() -> usize {
     DRAWN.load(Ordering::Relaxed)
 }
@@ -340,6 +353,8 @@ impl RenderBackend for VitaGlBackend {
 
     fn render(&mut self, frame: &FrameParams, instances: &[Instance]) -> Result<FrameStatus, RenderError> {
         DRAWN.store(0, Ordering::Relaxed);
+        BACKDROPS.store(0, Ordering::Relaxed);
+        BACKDROP_DRAWS.store(0, Ordering::Relaxed);
         unsafe {
             sys::glClearColor(frame.clear_color[0], frame.clear_color[1], frame.clear_color[2], 1.0);
             sys::glClear(sys::GL_COLOR_BUFFER_BIT | sys::GL_DEPTH_BUFFER_BIT);
@@ -406,6 +421,9 @@ impl RenderBackend for VitaGlBackend {
                     };
                     if mesh.backdrop != (pass == 0) {
                         continue;
+                    }
+                    if pass == 0 {
+                        BACKDROPS.fetch_add(1, Ordering::Relaxed);
                     }
                     let frustum = if pass == 0 { &frustum_far } else { &frustum };
                     if crate::render_setup::culled(&instance.transform, mesh.center, mesh.radius, frustum, eye, CULL) {
@@ -546,6 +564,9 @@ impl RenderBackend for VitaGlBackend {
 
                         let index_offset = (draw.first_index as usize * 2) as *const c_void;
                         DRAWN.fetch_add(1, Ordering::Relaxed);
+                        if pass == 0 {
+                            BACKDROP_DRAWS.fetch_add(1, Ordering::Relaxed);
+                        }
                         sys::glDrawElements(
                             sys::GL_TRIANGLES,
                             draw.index_count as i32,
