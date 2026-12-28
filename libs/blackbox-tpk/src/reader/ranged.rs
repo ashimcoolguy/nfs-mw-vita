@@ -85,7 +85,7 @@ fn past_end(at: u64) -> Error {
 }
 
 /// A seekable source behind a read-ahead window over the file's metadata.
-struct Window<R> {
+pub(super) struct Window<R> {
     src: R,
     file_len: u64,
     buf: Vec<u8>,
@@ -94,13 +94,13 @@ struct Window<R> {
 }
 
 impl<R: Read + Seek> Window<R> {
-    fn new(src: R, file_len: u64) -> Self {
+    pub(super) fn new(src: R, file_len: u64) -> Self {
         Self { src, file_len, buf: Vec::new(), start: 0 }
     }
 
     /// `len` bytes of pixel data at `at`, read exactly: the window is for metadata, and
     /// refilling it around a texture would drag in its neighbours' unwanted pixels.
-    fn read_data(&mut self, at: u64, len: u64) -> Result<Vec<u8>> {
+    pub(super) fn read_data(&mut self, at: u64, len: u64) -> Result<Vec<u8>> {
         let len = usize::try_from(len).map_err(|_| too_big(at, len))?;
         self.src.seek(SeekFrom::Start(at))?;
         let mut buf = vec![0u8; len];
@@ -111,7 +111,7 @@ impl<R: Read + Seek> Window<R> {
     /// `len` bytes of metadata at `at` (a pack's info chunk), served from the window
     /// when they fit in it, otherwise read exactly: what follows such a block is pixel
     /// data, so reading ahead past it would pull in bytes the walk must not touch.
-    fn read_meta(&mut self, at: u64, len: u64, limit: u64) -> Result<Vec<u8>> {
+    pub(super) fn read_meta(&mut self, at: u64, len: u64, limit: u64) -> Result<Vec<u8>> {
         let len = usize::try_from(len).map_err(|_| too_big(at, len))?;
         if len == 0 {
             return Ok(Vec::new());
@@ -150,7 +150,7 @@ impl<R: Read + Seek> Window<R> {
     }
 
     /// The chunk header at `at`: `(id, size)`. `limit` caps any refill.
-    fn header(&mut self, at: u64, limit: u64) -> Result<(u32, u64)> {
+    pub(super) fn header(&mut self, at: u64, limit: u64) -> Result<(u32, u64)> {
         self.ensure(at, HEADER_LEN, limit)?;
         let from = (at - self.start) as usize;
         let h = &self.buf[from..from + HEADER_LEN];
@@ -162,7 +162,7 @@ impl<R: Read + Seek> Window<R> {
 
 /// Walks the sibling chunks in `at..end`, descending into containers when `descend` is
 /// set and reading every texture pack.
-fn walk<R: Read + Seek>(
+pub(super) fn walk<R: Read + Seek>(
     src: &mut Window<R>,
     mut at: u64,
     end: u64,
@@ -198,7 +198,7 @@ fn walk<R: Read + Seek>(
 }
 
 /// The child of a chunk payload with `id`.
-fn child(payload: &[u8], id: u32) -> Option<Chunk<'_>> {
+pub(super) fn child(payload: &[u8], id: u32) -> Option<Chunk<'_>> {
     chunks(payload).filter_map(|c| c.ok()).find(|c| c.id == id)
 }
 
@@ -247,7 +247,7 @@ fn read_pack<R: Read + Seek>(
 }
 
 /// The `TexturePackDataArray` child of the data container in `start..end`: `(payload offset, payload length)`.
-fn find_array<R: Read + Seek>(src: &mut Window<R>, start: u64, end: u64) -> Result<Option<(u64, u64)>> {
+pub(super) fn find_array<R: Read + Seek>(src: &mut Window<R>, start: u64, end: u64) -> Result<Option<(u64, u64)>> {
     let mut pos = start;
     while pos + HEADER <= end {
         let (id, size) = src.header(pos, end)?;

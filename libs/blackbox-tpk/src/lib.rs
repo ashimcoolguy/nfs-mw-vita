@@ -43,8 +43,8 @@ pub use error::{Error, Result};
 pub use format::{AlphaUsage, PixelFormat};
 pub use gain::{scale_colour_block, scale_dxt_colour};
 pub use reader::{
-    read_texture_packs, read_texture_packs_filtered, read_texture_packs_ranged, read_texture_packs_ranged_with,
-    walk_texture_packs_ranged,
+    TextureIndex, read_texture_packs, read_texture_packs_filtered, read_texture_packs_ranged,
+    read_texture_packs_ranged_with, walk_texture_packs_ranged,
 };
 pub use scroll::{TextureScroll, read_texture_scrolls};
 pub use texture::{Texture, TexturePack};

@@ -3,7 +3,7 @@ use blackbox_chunk::{PAD_BYTE, ids};
 use crate::info::InfoRecord;
 use crate::reader::read_compressed_texture;
 use crate::{
-    AlphaUsage, PixelFormat, TexturePack, layout, read_texture_packs, read_texture_packs_filtered,
+    AlphaUsage, PixelFormat, TextureIndex, TexturePack, layout, read_texture_packs, read_texture_packs_filtered,
     read_texture_packs_ranged, walk_texture_packs_ranged,
 };
 
@@ -295,6 +295,48 @@ fn ranged_read_finds_packs_after_other_chunks_and_inside_containers() {
     let packs = read_texture_packs_ranged(&mut std::io::Cursor::new(&file), |_| true).unwrap();
     assert_eq!(packs.len(), 2);
     assert_eq!(packs[0].textures[0].data, pixels(1));
+}
+
+fn assert_index_reads_like_the_ranged_walk(file: &[u8], descend: bool) {
+    let expected = read_texture_packs_filtered(file, |_| true).unwrap();
+    let mut src = std::io::Cursor::new(file);
+    let index = TextureIndex::build(&mut src, descend).unwrap();
+    for tex in expected.iter().flat_map(|p| p.textures.iter()) {
+        assert!(index.contains(tex.name_hash), "{:08X} not indexed", tex.name_hash);
+        let mut src = std::io::Cursor::new(file);
+        let read = index.read(&mut src, tex.name_hash).unwrap().expect("indexed");
+        assert_eq!(read.name_hash, tex.name_hash);
+        assert_eq!(read.data, tex.data);
+        assert_eq!(
+            (read.width, read.height, read.format, read.mip_levels),
+            (tex.width, tex.height, tex.format, tex.mip_levels)
+        );
+    }
+    let mut src = std::io::Cursor::new(file);
+    assert!(index.read(&mut src, 0xDEAD_BEEF).unwrap().is_none());
+    assert_eq!(index.hashes().count(), expected.iter().map(|p| p.textures.len()).sum::<usize>());
+}
+
+#[test]
+fn index_reads_plain_and_compressed_packs_like_the_ranged_walk() {
+    let plain = plain_pack(&sample_textures(), None);
+    let compressed = compressed_pack(&sample_textures(), None);
+    for file in [&plain, &compressed] {
+        assert_index_reads_like_the_ranged_walk(file, true);
+    }
+}
+
+#[test]
+fn index_reads_a_texture_with_one_seek_and_one_read() {
+    let big: Vec<(u32, Vec<u8>)> = (0..8u32).map(|i| (0x100 + i, vec![i as u8; 4096])).collect();
+    let file = plain_pack(&big, None);
+    let mut src = std::io::Cursor::new(&file);
+    let index = TextureIndex::build(&mut src, true).unwrap();
+    let mut src = Counting { inner: std::io::Cursor::new(&file), read: 0 };
+    let tex = index.read(&mut src, 0x103).unwrap().unwrap();
+    assert_eq!(tex.data, vec![3u8; 4096]);
+    // The texture's pixels and nothing else: no metadata is re-read for a known hash.
+    assert!(src.read <= 4096 * 2, "read {} bytes for one texture", src.read);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Finding packs, reading their header and dispatching on the pack form.
 
 mod compressed;
+mod indexed;
 mod plain;
 mod ranged;
 
@@ -11,6 +12,7 @@ use crate::{Error, Result, TexturePack, layout};
 
 #[cfg(test)]
 pub(crate) use compressed::read_compressed_texture;
+pub use indexed::TextureIndex;
 pub use ranged::{read_texture_packs_ranged, read_texture_packs_ranged_with, walk_texture_packs_ranged};
 
 fn cstr(b: &[u8]) -> String {
