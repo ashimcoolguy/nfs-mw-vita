@@ -76,19 +76,20 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
     // vitaGL sizes every level > 0 off the texture's stored chain: each one
     // reallocates the CDRAM block and re-copies the chain. A realloc that fails under
     // VRAM pressure falls into a NULL memcpy inside vitaGL and corrupts the heap
-    // (random crashes mid-drive). Streaming also keeps the pool near full, so a
-    // free-memory line never opens. A size gate decides instead: only big textures
-    // (level 0 at 128 KiB up — the ground, grass and cliff papers whose minification
-    // the eye actually reads) take their shipped chain, ~88 of the section textures
-    // for +11 MiB of pool; everything else stays the lone top level. Set
-    // MW_MIP_TAIL=1 to also synthesize the missing tail levels of the gated ones.
+    // (random crashes mid-drive). Two more constraints shape the policy:
+    // - Streaming keeps the pool near full, so a free-memory gate never opens; a size
+    //   gate decides instead. Level 0 at 128 KiB up — the ground, grass, cliff and sky
+    //   papers the eye actually minifies — takes the chain (~88 section textures,
+    //   +11 MiB); everything else stays the lone top level.
+    // - An INCOMPLETE chain samples black past its last level (the sky dome went
+    //   black above the horizon): a gated texture's missing tail is synthesized down
+    //   to 1x1, making the chain complete.
     const MIP_LEVEL0: usize = 128 * 1024;
-    let tail = std::env::var("MW_MIP_TAIL").as_deref() == Ok("1");
     let big = mips[0].len() >= MIP_LEVEL0;
-    if !big || (mips.len() < full as usize && !tail) {
+    if !big {
         mips.truncate(1);
     }
-    if tail && big && mips.len() < full as usize {
+    if big && mips.len() < full as usize {
         let format = match format {
             PixelFormat::Bc1 => blackbox_tpk::PixelFormat::Dxt1,
             PixelFormat::Bc2 => blackbox_tpk::PixelFormat::Dxt3,
