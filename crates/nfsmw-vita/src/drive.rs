@@ -39,6 +39,12 @@ pub fn drawn(solid: &blackbox_solid::Solid) -> bool {
     if solid.name == "SKY_SPECULAR" {
         return false;
     }
+    // `SHD_*` are the original's shadow-decal overlays: thin UV bands of a shadow
+    // texture over big geometry. Drawn opaque they smear the band across the whole
+    // wall (the stretched road); the shadow blend is not decoded yet.
+    if solid.name.starts_with("SHD_") {
+        return false;
+    }
     !solid.name.starts_with("SHADOW_")
 }
 
