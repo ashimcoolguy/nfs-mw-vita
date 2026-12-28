@@ -49,7 +49,7 @@ impl SimGround {
     /// points: the body's wall probe (scenes/world/drive/walls.rs's world_cast_with_mask).
     fn wall_probe(&self, from: Vec3, to: Vec3) -> Option<(Vec3, Vec3)> {
         let options = blackbox_collision::RayOptions {
-            exclude: 0,
+            exclude: u32::from(blackbox_collision::GROUP_EXCLUSION),
             skip_groups: true,
             ..blackbox_collision::RayOptions::default()
         };
@@ -72,8 +72,11 @@ fn sweep_contact(ground: &SimGround, previous: Vec3, position: Vec3) -> Option<(
     if len < 1e-4 {
         return None;
     }
-    let options =
-        blackbox_collision::RayOptions { exclude: 0, skip_groups: true, ..blackbox_collision::RayOptions::default() };
+    let options = blackbox_collision::RayOptions {
+        exclude: u32::from(blackbox_collision::GROUP_EXCLUSION),
+        skip_groups: true,
+        ..blackbox_collision::RayOptions::default()
+    };
     let hit = ground.collision.ray_cast(previous.to_array(), position.to_array(), &options)?;
     let normal = Vec3::from(hit.normal);
     // Only a face opposing the motion is a wall the centre crossed.
