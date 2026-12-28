@@ -197,6 +197,24 @@ impl TextureIndex {
         Ok(())
     }
 
+    /// Bytes of heap the index holds: the packs' info chunks and the hash table.
+    pub fn heap_bytes(&self) -> usize {
+        let packs: usize = self
+            .packs
+            .iter()
+            .map(|p| match p {
+                Pack::Plain(p) => p.info.len(),
+                Pack::Compressed(p) => p.entries.len(),
+            })
+            .sum();
+        packs + self.by_hash.len() * (8 + std::mem::size_of::<Location>())
+    }
+
+    /// The number of texture packs in the source.
+    pub fn packs_count(&self) -> usize {
+        self.packs.len()
+    }
+
     /// Whether a texture with this hash is in the source.
     pub fn contains(&self, hash: u32) -> bool {
         self.by_hash.contains_key(&hash)

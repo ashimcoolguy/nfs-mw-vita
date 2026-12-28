@@ -47,7 +47,11 @@ impl BunSource {
             // A failed step ends the walk with what it has: the hashes found so far
             // still read, the rest wait for good.
             self.indexed = true;
-            crate::log!("[NFSMW-VITA] bun index: {} textures indexed", self.index.hashes().count());
+            crate::log!(
+                "[NFSMW-VITA] bun index: {} textures indexed, {} KiB of heap",
+                self.index.hashes().count(),
+                self.index.heap_bytes() >> 10
+            );
             return true;
         }
         self.indexer = Some(indexer);
