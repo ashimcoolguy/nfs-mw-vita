@@ -73,7 +73,16 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
             break;
         }
     }
-    if mips.len() < full as usize && std::env::var("MW_MIP_TAIL").as_deref() == Ok("1") {
+    // vitaGL sizes every level > 0 off the texture's stored chain: each one
+    // reallocates the CDRAM block and re-copies the chain, and a realloc under VRAM
+    // pressure corrupts neighbouring allocations (random crashes mid-drive). Incomplete
+    // chains therefore go up as the lone top level, as they did before the tail
+    // experiment; set MW_MIP_TAIL=1 to opt into the synthesized tail.
+    let tail = std::env::var("MW_MIP_TAIL").as_deref() == Ok("1");
+    if mips.len() < full as usize && !tail {
+        mips.truncate(1);
+    }
+    if tail && mips.len() < full as usize {
         let format = match format {
             PixelFormat::Bc1 => blackbox_tpk::PixelFormat::Dxt1,
             PixelFormat::Bc2 => blackbox_tpk::PixelFormat::Dxt3,
