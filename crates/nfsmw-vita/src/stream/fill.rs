@@ -123,20 +123,24 @@ impl TileStream {
         }
     }
 
-    /// Opens the stream bun as a texture source and starts indexing it; the work
-    /// proceeds in [`poll_bun`](Self::poll_bun). Nothing is read here.
+    /// Opens the stream bun as a texture source and starts indexing it (or restores
+    /// the cached index); the work proceeds in [`poll_bun`](Self::poll_bun). Nothing
+    /// is read here.
     fn open_bun(&mut self) {
-        self.bun = BunSource::open(&self.dir.root().join("TRACKS/STREAML2RA.BUN"));
+        self.bun =
+            BunSource::open(&self.dir.root().join("TRACKS/STREAML2RA.BUN"), std::path::Path::new("ux0:data/nfsmw"));
         if self.bun.is_some() {
             crate::log!("[NFSMW-VITA] bun index: walking STREAML2RA.BUN");
         }
     }
 
-    /// Gives the frame's budget to the stream bun: first its index (a few top-level
-    /// chunks per frame), then the pending textures — each read by hash with one seek
-    /// and uploaded, its grey stand-in redirected to it (the meshes keep their baked
-    /// handles, the backend draws through [`RenderBackend::redirect_texture`]). A hash
-    /// the complete index does not hold is retired for good. Called once per frame.
+    /// Gives the frame's budget to the stream bun: first its index (a few chunk
+    /// headers per frame), then the pending textures — each read by hash with one
+    /// seek and uploaded, its grey stand-in redirected to it (the meshes keep their
+    /// baked handles, the backend draws through [`RenderBackend::redirect_texture`]).
+    /// Hashes whose packs are indexed already upload while the walk continues, so the
+    /// world colours in during it; a hash the complete index does not hold is retired
+    /// for good. Called once per frame.
     pub fn poll_bun(&mut self, backend: &mut dyn RenderBackend) {
         if self.bun.is_none() && !self.pending.is_empty() {
             self.open_bun();
@@ -147,13 +151,13 @@ impl TileStream {
         // A time box, not a drain: the index walk and the uploads share it, so a frame
         // neither stalls on the walk nor uploads a thousand textures at once.
         let deadline = std::time::Instant::now() + UPLOAD_BUDGET;
-        let ready = self.bun.as_mut().is_some_and(|bun| bun.advance_index(deadline));
-        if !ready {
-            return;
-        }
+        let _ = self.bun.as_mut().is_some_and(|bun| bun.advance_index(deadline));
         let mut uploaded = 0usize;
         while std::time::Instant::now() < deadline && self.upload_next(backend, &mut uploaded) {}
-        // Hashes the index has no entry for: nothing will ever bring them.
+        // Hashes the finished index has no entry for: nothing will ever bring them.
+        if !self.bun.as_ref().is_some_and(|bun| bun.index_ready()) {
+            return;
+        }
         let Some(bun) = self.bun.as_ref() else { return };
         let missed: Vec<u32> = self.pending.keys().copied().filter(|h| bun.missed(*h)).collect();
         if missed.is_empty() {
@@ -166,11 +170,26 @@ impl TileStream {
         crate::log!("[NFSMW-VITA] bun: {} hashes not in bundle, retired", missed.len());
     }
 
-    /// Reads and uploads the next pending texture. `false` when none is left, one
-    /// was read without uploading (see inside), or a retry is due next frame.
+    /// Reads and uploads the next pending texture whose pack the index holds already:
+    /// a hash whose pack is not indexed yet is skipped, not waited on, so the walk is
+    /// never blocked by it. `false` when none is left or a retry is due next frame.
     fn upload_next(&mut self, backend: &mut dyn RenderBackend, uploaded: &mut usize) -> bool {
-        let Some(&hash) = self.pending.keys().next() else { return false };
-        let Some(tex) = self.bun.as_mut().and_then(|bun| bun.read(hash)) else { return false };
+        let Some(&hash) = self.pending.keys().find(|h| self.bun.as_ref().is_some_and(|bun| bun.contains(**h))) else {
+            return false;
+        };
+        let Some(tex) = self.bun.as_mut().and_then(|bun| bun.read(hash)) else {
+            // The index holds the hash but the read failed (a card read error): retry
+            // within the cap, then leave it grey for good.
+            let tries = self.retries.entry(hash).or_insert(0);
+            *tries += 1;
+            if *tries >= MAX_RETRIES {
+                crate::log!("[NFSMW-VITA] bun: {hash:08X} read failed {MAX_RETRIES} times, giving up");
+                self.pending.remove(&hash);
+                self.dead.insert(hash);
+                return true;
+            }
+            return false;
+        };
         self.pending.remove(&hash);
         // The tile that owned the grey stand-in may have unloaded it meanwhile; a
         // texture nothing references is not worth uploading.
