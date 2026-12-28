@@ -40,7 +40,17 @@ pub fn set_up_lighting(frame: &FrameParams) {
         sys::glLightfv(sys::GL_LIGHT0, sys::GL_AMBIENT, light_ambient.as_ptr());
         sys::glLightfv(sys::GL_LIGHT0, sys::GL_SPECULAR, light_specular.as_ptr());
 
-        sys::glDisable(sys::GL_FOG);
+        // Linear distance fog to the frame's clear colour: the panorama solids
+        // (PAN_*, the ocean plane and the distant city) are authored to dissolve into
+        // it, and un-fogged they hang over the road as walls of stretched texture.
+        // Start late enough that the drivable city stays crisp; end inside the
+        // projection's far plane so the streamed-tiles' rim blends away too.
+        let fog = [frame.clear_color[0], frame.clear_color[1], frame.clear_color[2], 1.0f32];
+        sys::glFogfv(sys::GL_FOG_COLOR, fog.as_ptr());
+        sys::glFogi(sys::GL_FOG_MODE, sys::GL_LINEAR);
+        sys::glFogf(sys::GL_FOG_START, 350.0);
+        sys::glFogf(sys::GL_FOG_END, 1500.0);
+        sys::glEnable(sys::GL_FOG);
     }
 }
 

@@ -29,13 +29,12 @@ pub fn log_giant_solid(solid: &blackbox_solid::Solid) {
     }
 }
 
-/// Whole-city panorama impostors (`PAN_*`): billboards kilometres across, meant for the
-/// horizon under the original's distance fog. Without the fog pass they hang over the
-/// road as a wall of stretched texture (the leaf wall) — the drive view leaves them out.
-/// `SHADOW_*` are flat decal geometry that the original blends over the road; drawn
-/// opaque they are the dark slabs covering it.
+/// `SHADOW_*` are flat decal geometry the original blends over the road; drawn opaque
+/// they are dark slabs covering it. `PAN_*` panoramas draw too — they carry the ocean
+/// plane and the distant city (the see-through-world void without them) — and need the
+/// render's distance fog, which the backend now provides.
 pub fn drawn(solid: &blackbox_solid::Solid) -> bool {
-    !solid.name.starts_with("PAN_") && !solid.name.starts_with("PANORAMA") && !solid.name.starts_with("SHADOW_")
+    !solid.name.starts_with("SHADOW_")
 }
 
 /// A scenery instance waiting for its library mesh: the tile loaded before the X0
