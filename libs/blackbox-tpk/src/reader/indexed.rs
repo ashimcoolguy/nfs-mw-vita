@@ -73,8 +73,11 @@ impl<R: Read + Seek> Indexer<R> {
         Ok(Self { src: Window::new(src, file_len), descend, at: 0, end: file_len, stack: Vec::new(), done: false })
     }
 
-    /// Indexes the next top-level chunk into `index`. `false` once the source is
-    /// exhausted; calling it again is a no-op that keeps returning `false`.
+    /// Processes one chunk of the walk into `index`: a texture pack is indexed, any
+    /// other chunk is skipped with one header read. `false` once the source is
+    /// exhausted; calling it again is a no-op that keeps returning `false`. One chunk
+    /// per call keeps a frame loop's budget honest: a step is a few reads, never the
+    /// skip to the next pack (up to 50 reads when two packs sit far apart).
     pub fn step(&mut self, index: &mut TextureIndex) -> Result<bool> {
         if self.done {
             return Ok(false);
@@ -91,6 +94,7 @@ impl<R: Read + Seek> Indexer<R> {
             let (id, size) = self.src.header(self.at, self.end)?;
             let payload = self.at + HEADER;
             if size > self.end - payload {
+                // A truncated chunk ends this range: the enclosing container carries on.
                 let Some(next) = self.stack.pop() else {
                     self.done = true;
                     return Ok(false);
@@ -106,9 +110,10 @@ impl<R: Read + Seek> Indexer<R> {
             if self.descend && id & CONTAINER_BIT != 0 {
                 self.stack.push((payload + size, self.end));
                 (self.at, self.end) = (payload, payload + size);
-                continue;
+                return Ok(true);
             }
             self.at = payload + size;
+            return Ok(true);
         }
     }
 
