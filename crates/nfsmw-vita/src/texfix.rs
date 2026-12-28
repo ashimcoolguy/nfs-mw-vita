@@ -73,7 +73,7 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
             break;
         }
     }
-    if mips.len() < full as usize {
+    if mips.len() < full as usize && std::env::var("MW_MIP_TAIL").as_deref() == Ok("1") {
         let format = match format {
             PixelFormat::Bc1 => blackbox_tpk::PixelFormat::Dxt1,
             PixelFormat::Bc2 => blackbox_tpk::PixelFormat::Dxt3,
