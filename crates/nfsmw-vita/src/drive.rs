@@ -38,15 +38,45 @@ pub fn drawn(solid: &blackbox_solid::Solid) -> bool {
     !solid.name.starts_with("PAN_") && !solid.name.starts_with("PANORAMA") && !solid.name.starts_with("SHADOW_")
 }
 
+/// A scenery instance waiting for its library mesh: the tile loaded before the X0
+/// library finished (it streams in over frames now), so the placement is stored and
+/// inserted into the tile's block once [`poll_shared`](crate::stream::TileStream::poll_shared)
+/// uploads the mesh.
+pub struct PendingScenery {
+    /// The library solid's name hash.
+    pub key: u32,
+    transform: Mat4,
+}
+
+impl PendingScenery {
+    /// The instance to splice into the scene's world list once `mesh` uploaded.
+    pub fn to_instance(&self, mesh: MeshHandle) -> Instance {
+        Instance {
+            mesh,
+            transform: self.transform,
+            key: InstanceKey::TRANSIENT,
+            shadow: Default::default(),
+            emission: 0.0,
+            environment_occlusion: 0.0,
+            forward_speed: 0.0,
+            owner_key: InstanceKey::TRANSIENT,
+            flip_winding: false,
+        }
+    }
+}
+
 /// Places a section's scenery instances on the library (and the section's own) meshes:
 /// the player-view instances only, each with its authored matrix. The exclude bits hide
 /// the variant copies stacked on one spot (three minivans share a position; the bits
-/// pick the one this view shows).
+/// pick the one this view shows). An instance whose mesh is neither the section's own
+/// nor an uploaded library mesh goes into `pendings` instead of being dropped — the
+/// library streams in over frames, and [`PendingScenery`] places it later.
 pub fn place_scenery(
     data: &SectionData,
     own: &HashMap<u32, MeshHandle>,
     library: &HashMap<u32, MeshHandle>,
     instances: &mut Vec<Instance>,
+    pendings: &mut Vec<PendingScenery>,
 ) -> (usize, usize) {
     let rules = &blackbox_scenery::layout::MOST_WANTED.visibility;
     let mut placed = 0usize;
@@ -59,7 +89,10 @@ pub fn place_scenery(
             }
             let Some(info) = scenery.info_of(inst) else { continue };
             let Some(&key) = info.solid_keys.first() else { continue };
-            let Some(&mesh) = own.get(&key).or_else(|| library.get(&key)) else { continue };
+            let Some(&mesh) = own.get(&key).or_else(|| library.get(&key)) else {
+                pendings.push(PendingScenery { key, transform: Mat4::from_cols_array_2d(&inst.matrix_columns()) });
+                continue;
+            };
             instances.push(Instance {
                 mesh,
                 transform: Mat4::from_cols_array_2d(&inst.matrix_columns()),
@@ -86,6 +119,7 @@ fn upload_section(
     library: &HashMap<u32, MeshHandle>,
     instances: &mut Vec<Instance>,
     meshes: &mut Vec<MeshHandle>,
+    pendings: &mut Vec<PendingScenery>,
 ) {
     let lookup = |hash: u32| materials.get(&hash).copied();
     // The scenery-managed templates: solids that any info with an instance places. The
@@ -146,7 +180,7 @@ fn upload_section(
     }
     // Every scenery instance the player view draws: its highest-detail solid with its
     // authored matrix, on the section's own meshes or the shared library.
-    let (placed, hidden) = place_scenery(data, &own, library, instances);
+    let (placed, hidden) = place_scenery(data, &own, library, instances, pendings);
     let total = data.scenery.iter().map(|s| s.instances.len()).sum::<usize>();
     crate::log!("[NFSMW-VITA] section: {} solids, {placed}/{total} placed, {hidden} view-hidden", data.solids.len());
 }
@@ -160,8 +194,9 @@ pub fn upload_tile(
     library: &HashMap<u32, MeshHandle>,
     instances: &mut Vec<Instance>,
     meshes: &mut Vec<MeshHandle>,
+    pendings: &mut Vec<PendingScenery>,
 ) {
-    upload_section(backend, data, materials, library, instances, meshes)
+    upload_section(backend, data, materials, library, instances, meshes, pendings)
 }
 
 impl LoadedModel {

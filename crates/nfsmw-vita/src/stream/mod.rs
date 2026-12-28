@@ -7,9 +7,9 @@ use std::io::{Read, Seek};
 
 use blackbox_gfx::{BlendMode, Instance, MeshHandle, RenderBackend, Shading, TextureHandle};
 use game_install::GameDir;
-use nfsmw_data::world::{SectionData, WorldIndex, load_section};
+use nfsmw_data::world::{SectionData, WorldIndex, load_section, parse_section};
 
-use crate::drive::upload_tile;
+use crate::drive::{PendingScenery, upload_tile};
 use bun::BundleSource;
 use grey::drop_grey_groups;
 
@@ -17,6 +17,42 @@ use grey::drop_grey_groups;
 /// instead of staying for the drive. The pool is 96 MiB; the spawn's textures fill
 /// most of it, and the first tile batch after that needs room for its meshes.
 const VRAM_LOW: usize = 8 * 1024 * 1024;
+
+/// Time one frame gives to reading the X0 library's bytes off the card. The section is
+/// 18.7 MB; sliced reads keep every frame under the budget instead of one 40 s stall.
+const LIB_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
+/// Time one frame gives to uploading library solids (one `upload_solid` is ~10 ms of
+/// driver time on hardware; 2330 of them were the spawn's 39 s hitch).
+const LIB_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
+/// The library read slices per frame step: 64 KiB keeps one card read a short frame
+/// even at the slowest card speeds; the budget loop just stops early on fast cards.
+const LIB_SLICE: u64 = 64 * 1024;
+
+/// The X0 library's progressive load: read its bytes in slices, parse once, then upload
+/// its solids a few per frame with [`LIB_BUDGET`], finishing with Z0's sky. The tiles
+/// stream in meanwhile and register [`PendingScenery`] for library meshes not uploaded
+/// yet; [`TileStream::poll_shared`] splices those in as their meshes arrive.
+enum SharedLoad {
+    Read {
+        section: usize,
+        file: std::fs::File,
+        buf: Vec<u8>,
+    },
+    Parse {
+        section: usize,
+        buf: Vec<u8>,
+    },
+    Upload {
+        data: Box<SectionData>,
+        next: usize,
+        uploaded_ms: u128,
+        count: usize,
+    },
+    /// Z0 (the sky domes and the airliner): read, parse and place in one frame — a
+    /// section a fraction of the library's size.
+    Sky,
+    Done,
+}
 
 /// Tiles one streaming frame of [`TileStream::update`] loads or unloads, so a frame
 /// carries the cost of only a few section parses and uploads (the spawn passes more).
@@ -60,13 +96,18 @@ pub struct TileStream {
     /// any mesh still points at it leaves that mesh sampling a reused GL id.
     refs: HashMap<u32, usize>,
     /// This frame's streaming work, attributed to a frame-time spike by `take_work`.
-    work: (usize, usize, usize),
+    work: (usize, usize, usize, usize),
     /// Stream-bun textures uploaded since the spawn, for the Frame log's pacing.
     bun_uploaded: usize,
     /// The bundles' texture sources, read-priority order (the global bundles first,
     /// the stream bun last): each index is built or restored a few chunks per frame,
     /// then every wanted hash is read with one seek. See [`BundleSource`].
     sources: Vec<BundleSource>,
+    /// The X0 library's progressive load, advanced once per frame by
+    /// [`TileStream::poll_shared`].
+    shared: SharedLoad,
+    /// Library solids uploaded so far, for the Frame log's pacing.
+    lib_uploaded: usize,
 }
 
 struct Tile {
@@ -80,6 +121,10 @@ struct Tile {
     scene_count: usize,
     /// The collision packs' section numbers (a tile may carry several), for `remove`.
     collision_sections: Vec<u32>,
+    /// Scenery instances waiting for a library mesh the progressive X0 load has not
+    /// uploaded yet: spliced into this tile's block when the mesh arrives, removed
+    /// with the tile if it unloads first.
+    pending: Vec<PendingScenery>,
 }
 
 /// The scene-side result of loading one tile.
@@ -105,7 +150,7 @@ pub struct TileUnload {
 
 impl TileStream {
     /// Opens the track and reads its shared sections once.
-    pub fn open(backend: &mut dyn RenderBackend, dir: &GameDir, track: &str) -> Option<Self> {
+    pub fn open(dir: &GameDir, track: &str) -> Option<Self> {
         let index = WorldIndex::open(dir, track).ok()?;
         let mut stream = Self {
             index,
@@ -120,79 +165,247 @@ impl TileStream {
             pending: HashMap::new(),
             retries: HashMap::new(),
             dead: std::collections::HashSet::new(),
-            work: (0, 0, 0),
+            work: (0, 0, 0, 0),
             bun_uploaded: 0,
             sources: Vec::new(),
+            shared: SharedLoad::Done,
+            lib_uploaded: 0,
         };
-        stream.load_shared(backend);
+        stream.start_shared();
         Some(stream)
     }
 
-    /// Reads the X0 library (the tiles' external meshes) and seeds the Y0 pool's hash set.
-    /// The library's own textures come from the pool or GLOBALB before its meshes upload,
-    /// because a mesh's draw ranges bake material handles.
-    fn load_shared(&mut self, backend: &mut dyn RenderBackend) {
-        let Some(x0) = self.section_by_number(2400) else { return };
-        let Ok(mut file) = std::fs::File::open(self.dir.root().join(&self.index.stream_file)) else {
+    /// Starts the shared sections' progressive load: X0 first (the tiles' external
+    /// meshes), Z0's sky last. Nothing reads off the card here — the first frame after
+    /// the spawn must not stall.
+    fn start_shared(&mut self) {
+        self.shared = match self.section_by_number(2400) {
+            Some(section) => {
+                let sect = &self.index.sections[section];
+                let Ok(file) = std::fs::File::open(self.dir.root().join(&self.index.stream_file)) else {
+                    return;
+                };
+                SharedLoad::Read { section, file, buf: Vec::with_capacity(sect.size as usize) }
+            }
+            None => SharedLoad::Done,
+        };
+    }
+
+    /// Advances the X0 library's progressive load by one frame's budget: sliced reads
+    /// off the card, one parse, then a few solids uploaded per frame, ending with Z0's
+    /// sky. Tiles that streamed in earlier registered [`PendingScenery`] for meshes not
+    /// uploaded yet; every freshly uploaded mesh splices its waiters into the tile's
+    /// block in the scene's world list (later blocks shift, as an unload's drain does).
+    /// Called once per frame; a no-op once [`SharedLoad::Done`].
+    pub fn poll_shared(&mut self, backend: &mut dyn RenderBackend, world: &mut Vec<Instance>) {
+        let state = std::mem::replace(&mut self.shared, SharedLoad::Done);
+        match state {
+            SharedLoad::Done => {}
+            SharedLoad::Read { section, mut file, mut buf } => {
+                let sect = &self.index.sections[section];
+                let size = u64::from(sect.size);
+                if buf.is_empty() {
+                    let _ = file.seek(std::io::SeekFrom::Start(u64::from(sect.file_offset)));
+                }
+                let before = buf.len() as u64;
+                let started = std::time::Instant::now();
+                while std::time::Instant::now().duration_since(started) < LIB_READ_BUDGET {
+                    let want = size - buf.len() as u64;
+                    if want == 0 {
+                        break;
+                    }
+                    if (&mut file).take(want.min(LIB_SLICE)).read_to_end(&mut buf).unwrap_or(0) == 0 {
+                        crate::log!("[NFSMW-VITA] library read short at {} of {} bytes", buf.len(), sect.size);
+                        self.shared = SharedLoad::Sky;
+                        return;
+                    }
+                }
+                if buf.len() as u64 >= size {
+                    crate::log!(
+                        "[NFSMW-VITA] library read: {} KiB in {} ms",
+                        buf.len() >> 10,
+                        started.elapsed().as_millis()
+                    );
+                    self.shared = SharedLoad::Parse { section, buf };
+                } else {
+                    // The read's pace in the log: one line per 2 MiB boundary crossed.
+                    if before >> 21 != buf.len() as u64 >> 21 {
+                        crate::log!(
+                            "[NFSMW-VITA] library read {}/{} KiB, frame took {} ms",
+                            buf.len() >> 10,
+                            sect.size >> 10,
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    self.shared = SharedLoad::Read { section, file, buf };
+                }
+            }
+            SharedLoad::Parse { section, buf } => {
+                let started = std::time::Instant::now();
+                let data = match parse_section(section, &buf) {
+                    Ok(data) => data,
+                    Err(why) => {
+                        crate::log!("[NFSMW-VITA] library parse failed: {why}");
+                        self.shared = SharedLoad::Sky;
+                        return;
+                    }
+                };
+                crate::log!("[NFSMW-VITA] library parse: {} ms", started.elapsed().as_millis());
+                self.shared = SharedLoad::Upload { data: Box::new(data), next: 0, uploaded_ms: 0, count: 0 };
+            }
+            SharedLoad::Upload { .. } => {
+                self.shared = state;
+                self.prepare_and_upload_shared(backend, world);
+            }
+            SharedLoad::Sky => {
+                let started = std::time::Instant::now();
+                let Some(z0) = self.section_by_number(2600) else {
+                    self.shared = SharedLoad::Done;
+                    return;
+                };
+                let Ok(mut file) = std::fs::File::open(self.dir.root().join(&self.index.stream_file)) else {
+                    self.shared = SharedLoad::Done;
+                    return;
+                };
+                let Ok(data) = load_section(&mut file, z0, &self.index.sections[z0]) else {
+                    self.shared = SharedLoad::Done;
+                    return;
+                };
+                let empty = HashMap::new();
+                let mut dropped = Vec::new();
+                let (placed, hidden) =
+                    crate::drive::place_scenery(&data, &empty, &self.library, &mut self.shared_instances, &mut dropped);
+                crate::log!(
+                    "[NFSMW-VITA] sky: {placed} placed, {hidden} view-hidden of {} in {} ms",
+                    data.scenery.iter().map(|s| s.instances.len()).sum::<usize>(),
+                    started.elapsed().as_millis()
+                );
+                // The sky sits at the head of the world list like the old synchronous
+                // load placed it; every tile block shifts up to keep its base true.
+                let n = self.shared_instances.len();
+                if n > 0 {
+                    let shared = std::mem::take(&mut self.shared_instances);
+                    world.splice(0..0, shared);
+                    for tile in self.resident.values_mut() {
+                        tile.scene_base += n;
+                    }
+                }
+                self.shared = SharedLoad::Done;
+            }
+        }
+    }
+
+    /// The upload state's body, split out so `self` is not borrowed by the `match`.
+    /// Prepares the parsed library (the wanted textures, the UV repair, the grey-group
+    /// drop) on its first frame, then uploads solids within [`LIB_BUDGET`], resolving
+    /// pending scenery as each mesh lands.
+    fn prepare_and_upload_shared(&mut self, backend: &mut dyn RenderBackend, world: &mut Vec<Instance>) {
+        let SharedLoad::Upload { mut data, mut next, mut uploaded_ms, mut count } =
+            std::mem::replace(&mut self.shared, SharedLoad::Done)
+        else {
             return;
         };
-        // The Y0 pool needs no synchronous index: the background stream-bun walk covers
-        // the whole file, the pool section included, so every pool texture arrives the
-        // same way as any other one. Walking the 103 MB pool section here only stalled
-        // the loader.
-        let Ok(mut data) = load_section(&mut file, x0, &self.index.sections[x0]) else { return };
-        let mut wanted = HashMap::new();
-        for solid in &data.solids {
+        if next == 0 {
+            let started = std::time::Instant::now();
+            let mut wanted = HashMap::new();
+            for solid in &data.solids {
+                if !crate::drive::drawn(solid) {
+                    continue;
+                }
+                for group in &solid.groups {
+                    if let Some(hash) = group.diffuse_texture(solid) {
+                        wanted.insert(hash, ());
+                    }
+                }
+            }
+            self.fill_missing(backend, &wanted);
+            // The library outlives every tile: its hashes carry a permanent reference,
+            // so a tile unload never destroys a texture a library mesh draws.
+            for &hash in wanted.keys() {
+                *self.refs.entry(hash).or_insert(0) += 1;
+            }
+            for solid in &mut data.solids {
+                blackbox_scene::repair_world_uvs(solid, 16.0);
+            }
+            // A group whose texture only exists as the grey stand-in draws as the grey
+            // slab (the dark plates over roads: shadow overlays with no texture file).
+            // Dropping the group beats showing the plate — unless the texture is still
+            // on its way (the stream bun walk): dropping then would leave a permanent
+            // hole, because the later redirect fixes the material but not the meshes.
+            for solid in &mut data.solids {
+                drop_grey_groups(solid, &self.grey, &self.pending);
+            }
+            crate::log!(
+                "[NFSMW-VITA] library prepared: {} solids, {} wanted textures, {} ms",
+                data.solids.len(),
+                wanted.len(),
+                started.elapsed().as_millis()
+            );
+        }
+        let deadline = std::time::Instant::now() + LIB_BUDGET;
+        let started = std::time::Instant::now();
+        let mut landed: Vec<(u32, MeshHandle)> = Vec::new();
+        while next < data.solids.len() && std::time::Instant::now() < deadline {
+            let solid = &mut data.solids[next];
+            next += 1;
             if !crate::drive::drawn(solid) {
                 continue;
             }
-            for group in &solid.groups {
-                if let Some(hash) = group.diffuse_texture(solid) {
-                    wanted.insert(hash, ());
+            let lookup = |hash: u32| self.materials.get(&hash).copied();
+            if let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) {
+                self.library.insert(solid.name_hash, mesh);
+                landed.push((solid.name_hash, mesh));
+            }
+        }
+        uploaded_ms += started.elapsed().as_millis();
+        count += landed.len();
+        self.lib_uploaded += landed.len();
+        self.work.3 += landed.len();
+        if next >= data.solids.len() {
+            crate::log!(
+                "[NFSMW-VITA] library: {} of {} solids uploaded ({} library meshes) in {} ms",
+                self.library.len(),
+                data.solids.len(),
+                count,
+                uploaded_ms
+            );
+            self.shared = SharedLoad::Sky;
+        } else {
+            self.shared = SharedLoad::Upload { data, next, uploaded_ms, count };
+        }
+        // The meshes this frame uploaded pick up their waiting scenery. Each tile's
+        // block grows in place (a splice at its end); the later blocks' bases shift by
+        // the growth, the same bookkeeping an unload's drain does.
+        for (key, mesh) in landed {
+            let mut splices: Vec<(usize, Vec<Instance>)> = Vec::new();
+            for (t, tile) in self.resident.iter_mut() {
+                let mut insts = Vec::new();
+                let mut i = 0;
+                while i < tile.pending.len() {
+                    if tile.pending[i].key == key {
+                        let p = tile.pending.remove(i);
+                        insts.push(p.to_instance(mesh));
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !insts.is_empty() {
+                    splices.push((*t, insts));
+                }
+            }
+            for (t, insts) in splices {
+                let Some(tile) = self.resident.get_mut(&t) else { continue };
+                let pos = tile.scene_base + tile.scene_count;
+                let n = insts.len();
+                tile.scene_count += n;
+                world.splice(pos..pos, insts);
+                for (k, other) in self.resident.iter_mut() {
+                    if *k != t && other.scene_base >= pos {
+                        other.scene_base += n;
+                    }
                 }
             }
         }
-        self.fill_missing(backend, &wanted);
-        // The library outlives every tile: its hashes carry a permanent reference, so
-        // a tile unload never destroys a texture a library mesh draws.
-        for &hash in wanted.keys() {
-            *self.refs.entry(hash).or_insert(0) += 1;
-        }
-        for solid in &mut data.solids {
-            blackbox_scene::repair_world_uvs(solid, 16.0);
-        }
-        // A group whose texture only exists as the grey stand-in draws as the grey
-        // slab (the dark plates over roads: shadow overlays with no texture file).
-        // Dropping the group beats showing the plate — unless the texture is still
-        // on its way (the stream bun walk): dropping then would leave a permanent
-        // hole, because the later redirect fixes the material but not the meshes.
-        for solid in &mut data.solids {
-            drop_grey_groups(solid, &self.grey, &self.pending);
-        }
-        let lookup = |hash: u32| self.materials.get(&hash).copied();
-        for solid in &data.solids {
-            if !crate::drive::drawn(solid) {
-                continue;
-            }
-            crate::drive::log_giant_solid(solid);
-            if let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) {
-                self.library.insert(solid.name_hash, mesh);
-            }
-        }
-        crate::log!("[NFSMW-VITA] library: {} of {} solids uploaded", self.library.len(), data.solids.len());
-
-        // Z0 (the sky domes and the airliner): scenery only, always loaded by the
-        // original outside the zone lists. Its instances place on the X0 library's
-        // meshes (SKYDOME_XENON lives there); without it the sky is the clear colour.
-        let Some(z0) = self.section_by_number(2600) else { return };
-        let Ok(mut file) = std::fs::File::open(self.dir.root().join(&self.index.stream_file)) else { return };
-        let Ok(data) = load_section(&mut file, z0, &self.index.sections[z0]) else { return };
-        let empty = HashMap::new();
-        let (placed, hidden) = crate::drive::place_scenery(&data, &empty, &self.library, &mut self.shared_instances);
-        crate::log!(
-            "[NFSMW-VITA] sky: {placed} placed, {hidden} view-hidden of {}",
-            data.scenery.iter().map(|s| s.instances.len()).sum::<usize>()
-        );
     }
 
     /// The shared section with this stream-file number (X0 is 2400, Y0 is 2500).
@@ -205,10 +418,16 @@ impl TileStream {
         self.resident.len()
     }
 
-    /// The frame's streaming work (tiles loaded, textures uploaded, bun finds), read
+    /// The frame's streaming work (tiles loaded, textures uploaded, bun finds, library
+    /// meshes), read
     /// and reset once per frame; a hitch log names its cause.
-    pub fn take_work(&mut self) -> (usize, usize, usize) {
+    pub fn take_work(&mut self) -> (usize, usize, usize, usize) {
         std::mem::take(&mut self.work)
+    }
+
+    /// Library solids uploaded so far: the Frame log tracks the X0 load's pace with it.
+    pub fn lib_uploaded(&self) -> usize {
+        self.lib_uploaded
     }
 
     /// Stream-bun textures uploaded since the spawn: the Frame log tracks the world's
@@ -441,10 +660,18 @@ impl TileStream {
         for solid in &mut data.solids {
             drop_grey_groups(solid, &self.grey, &self.pending);
         }
-        upload_tile(backend, &data, &self.materials, &self.library, &mut instances, &mut meshes);
+        let mut pendings = Vec::new();
+        upload_tile(backend, &data, &self.materials, &self.library, &mut instances, &mut meshes, &mut pendings);
         self.resident.insert(
             t,
-            Tile { meshes, used, scene_base: 0, scene_count: instances.len(), collision_sections: sections.clone() },
+            Tile {
+                meshes,
+                used,
+                scene_base: 0,
+                scene_count: instances.len(),
+                collision_sections: sections.clone(),
+                pending: pendings,
+            },
         );
         Some(TileLoad { tile: t, instances, packs, sections })
     }

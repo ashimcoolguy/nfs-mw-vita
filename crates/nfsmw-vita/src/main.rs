@@ -145,7 +145,7 @@ fn main() {
         // X enters the drive scene, START leaves it back to the garage.
         if !in_drive && (pad.buttons & SCE_CTRL_CROSS) != 0 {
             crate::log!("[NFSMW-VITA] Entering drive mode...");
-            match stream::TileStream::open(&mut backend, &dir, TRACK) {
+            match stream::TileStream::open(&dir, TRACK) {
                 Some(mut stream) => {
                     // The spawn point: the centre of the nearest tile to the map centre —
                     // a tile's own middle always sits inside its collision pack, while the
@@ -170,10 +170,9 @@ fn main() {
                         surfaces: nfsmw_data::car::physics::SurfaceTable::default(),
                     };
                     let mut world: Vec<blackbox_gfx::Instance> = Vec::new();
-                    // The sky and its fellows sit at the head of the world list: they
-                    // outlive every tile the way the library does, so no unload drain
-                    // ever crosses them.
-                    world.append(&mut stream.shared_instances);
+                    // The sky and its fellows join at the head of the world list once
+                    // poll_shared reaches Z0 (they outlive every tile the way the
+                    // library does, so no unload drain ever crosses them).
                     for load in spawn_updates {
                         // The packs go in with `insert`: the grid already indexes the
                         // install's sections (the game streams them the same way).
@@ -293,6 +292,9 @@ fn main() {
             // Physics space back to the world map: (x, y, z) -> (z, -x) on the map plane.
             let (map_x, map_y) = (p.z, -p.x);
             stream.poll_bun(&mut backend);
+            // The X0 library streams in beside the tiles: a few solids a frame, each
+            // landing mesh splices its waiting scenery into the tile's block.
+            stream.poll_shared(&mut backend, &mut world_instances);
             // A frame's spare time goes to loading: quick tiles batch up, a slow card
             // read stands alone instead of stretching the hitch.
             let budget = std::time::Instant::now() + std::time::Duration::from_millis(120);
@@ -363,10 +365,10 @@ fn main() {
         last_us = now_us;
         frame_seconds = (dt_us as f32 / 1.0e6).clamp(1.0 / 240.0, 1.0 / 15.0);
         if dt_us > 50_000 && drive.is_some() {
-            let work = tiles.as_mut().map_or((0, 0, 0), TileStream::take_work);
-            let (tiles_loaded, uploads, bun) = work;
+            let work = tiles.as_mut().map_or((0, 0, 0, 0), TileStream::take_work);
+            let (tiles_loaded, uploads, bun, lib) = work;
             crate::log!(
-                "[NFSMW-VITA] hitch {} ms: tiles+{tiles_loaded} tex+{uploads} bun+{bun} heap_free={}M vram={}M ram={}M",
+                "[NFSMW-VITA] hitch {} ms: tiles+{tiles_loaded} tex+{uploads} bun+{bun} lib+{lib} heap_free={}M vram={}M ram={}M",
                 dt_us / 1000,
                 unsafe { crate::sys::mallinfo().fordblks >> 20 },
                 unsafe { crate::sys::vglMemFree(0) >> 20 },
@@ -381,7 +383,7 @@ fn main() {
                     let p = state.car.position();
                     let under = ground.road_y(p.x, p.z, p.y + 5.0);
                     format!(
-                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?} inst={inst} drawn={drawn} tiles={tiles} refs={refs} bun={bun_up} heap_used={heap_u}M heap_free={heap_f}M vram={vram}M ram={ram}M",
+                        "[NFSMW-VITA] Frame {frame_count}: drive pos=({:.1},{:.1},{:.1}) speed={:.1} road_under={under:?} inst={inst} drawn={drawn} tiles={tiles} refs={refs} bun={bun_up} lib={lib_up} heap_used={heap_u}M heap_free={heap_f}M vram={vram}M ram={ram}M",
                         p.x,
                         p.y,
                         p.z,
@@ -390,6 +392,7 @@ fn main() {
                         tiles = tiles.as_ref().map_or(0, |s| s.resident_count()),
                         refs = tiles.as_ref().map_or(0, |s| s.ref_count()),
                         bun_up = tiles.as_ref().map_or(0, |s| s.bun_uploaded()),
+                        lib_up = tiles.as_ref().map_or(0, |s| s.lib_uploaded()),
                         drawn = crate::backend::last_frame_drawn(),
                         heap_u = unsafe { crate::sys::mallinfo().uordblks / 1024 / 1024 },
                         heap_f = unsafe { crate::sys::mallinfo().fordblks / 1024 / 1024 },
