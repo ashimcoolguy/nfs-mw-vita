@@ -366,11 +366,14 @@ impl TileStream {
             }
             let lookup = |hash: u32| self.materials.get(&hash).copied();
             // Sky solids draw pre-lit: the dome is 19 km across, the distance fog
-            // would paint it the clear colour (the black sky).
+            // would paint it the clear colour (the black sky). Panoramas are the
+            // background layer: they never write depth (the tunnel blob).
             let sky = solid.name.starts_with("SKY");
+            let backdrop = solid.name.starts_with("PAN_") || solid.name.starts_with("PANORAMA");
             if let Some(mesh) =
                 blackbox_scene::upload_solid(backend, solid, &lookup, if sky { Shading::Sky } else { Shading::Lit })
             {
+                backend.set_backdrop(mesh, backdrop);
                 self.library.insert(solid.name_hash, mesh);
                 landed.push((solid.name_hash, mesh));
             }

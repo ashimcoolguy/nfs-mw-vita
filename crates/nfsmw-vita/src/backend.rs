@@ -53,6 +53,9 @@ struct VitaMesh {
     radius: f32,
     draws: Vec<DrawRange>,
     indices_count: usize,
+    /// Background layer (the `PAN_*` panoramas): drawn without depth write, so world
+    /// geometry in front always wins whatever the draw order.
+    backdrop: bool,
 }
 
 pub struct VitaGlBackend {
@@ -211,6 +214,12 @@ impl RenderBackend for VitaGlBackend {
         self.blend_overrides.insert(handle.raw() as u32, blend);
     }
 
+    fn set_backdrop(&mut self, mesh: MeshHandle, backdrop: bool) {
+        if let Some(Some(m)) = self.meshes.get_mut(mesh.raw()) {
+            m.backdrop = backdrop;
+        }
+    }
+
     fn create_mesh(&mut self, desc: &MeshDesc<'_>) -> MeshHandle {
         let mut bounds_min = [f32::MAX; 3];
         let mut bounds_max = [f32::MIN; 3];
@@ -297,6 +306,7 @@ impl RenderBackend for VitaGlBackend {
             radius,
             draws: desc.draws.clone(),
             indices_count: desc.indices.len(),
+            backdrop: false,
         }));
         MeshHandle::from_raw(handle_idx)
     }
@@ -372,6 +382,9 @@ impl RenderBackend for VitaGlBackend {
                 let Some(Some(mesh)) = self.meshes.get(instance.mesh.raw()) else {
                     continue;
                 };
+                // Backdrops (the PAN_* panoramas) never write depth: they are the
+                // background everything else draws over, whatever the order.
+                sys::glDepthMask(if mesh.backdrop { 0 } else { 1 });
                 if crate::render_setup::culled(&instance.transform, mesh.center, mesh.radius, &frustum, eye, CULL) {
                     continue;
                 }
@@ -417,10 +430,17 @@ impl RenderBackend for VitaGlBackend {
                         .unwrap_or(self.white_texture);
                     // The draw's baked blend is what its texture was when the mesh was
                     // created — possibly the grey stand-in's `Opaque`. A blend override
-                    // from the resolved texture wins (shadow decals, cut-outs).
-                    let blend = actual_handle
-                        .and_then(|h| self.blend_overrides.get(&(h.raw() as u32)).copied())
-                        .unwrap_or(draw.blend);
+                    // from the resolved texture wins (shadow decals, cut-outs). Sky draws
+                    // go opaque regardless: their textures' gradient alpha is not
+                    // transparency, and blended the dome greys out over the clear colour.
+                    let sky_draw = draw.shading == blackbox_gfx::Shading::Sky;
+                    let blend = if sky_draw {
+                        blackbox_gfx::BlendMode::Opaque
+                    } else {
+                        actual_handle
+                            .and_then(|h| self.blend_overrides.get(&(h.raw() as u32)).copied())
+                            .unwrap_or(draw.blend)
+                    };
 
                     sys::glEnable(sys::GL_TEXTURE_2D);
                     sys::glBindTexture(sys::GL_TEXTURE_2D, tex_id);

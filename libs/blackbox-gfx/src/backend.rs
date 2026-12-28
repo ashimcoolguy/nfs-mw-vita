@@ -131,6 +131,11 @@ pub trait RenderBackend {
     /// (shadow decal, cut-out foliage) must win once the redirect resolves.
     fn set_texture_blend(&mut self, _handle: TextureHandle, _blend: BlendMode) {}
 
+    /// Whether meshes made later reuse this flag as a backdrop: a background layer (the `PAN_*`
+    /// panoramas) that everything else draws over. A renderer may skip writing depth for it so
+    /// world geometry in front always wins, whatever the draw order. Default: not a backdrop.
+    fn set_backdrop(&mut self, _mesh: MeshHandle, _backdrop: bool) {}
+
     /// Overwrite `region` (`[x, y, width, height]` in texels) of the base level of a texture made with
     /// [`create_texture`](Self::create_texture) in [`PixelFormat::Rgba8`](crate::PixelFormat::Rgba8) with `rgba` (`width * height * 4`
     /// bytes, rows top to bottom), for a texture that changes while it is drawn (an instrument screen). The texture keeps its other
