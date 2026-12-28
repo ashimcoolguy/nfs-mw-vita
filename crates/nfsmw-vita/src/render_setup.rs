@@ -45,7 +45,10 @@ pub fn set_up_lighting(frame: &FrameParams) {
         // it, and un-fogged they hang over the road as walls of stretched texture.
         // Start late enough that the drivable city stays crisp; end inside the
         // projection's far plane so the streamed-tiles' rim blends away too.
-        let fog = [frame.clear_color[0], frame.clear_color[1], frame.clear_color[2], 1.0f32];
+        // The haze colour is the sky's horizon, not the clear colour: fogged geometry
+        // dissolves into the sky the backdrop pass painted, and a dark clear here is
+        // what made every far hill and panorama render near-black.
+        let fog = [0.78f32, 0.80, 0.84, 1.0];
         sys::glFogfv(sys::GL_FOG_COLOR, fog.as_ptr());
         sys::glFogi(sys::GL_FOG_MODE, sys::GL_LINEAR);
         sys::glFogf(sys::GL_FOG_START, 350.0);
