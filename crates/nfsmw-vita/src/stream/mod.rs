@@ -365,7 +365,12 @@ impl TileStream {
                 continue;
             }
             let lookup = |hash: u32| self.materials.get(&hash).copied();
-            if let Some(mesh) = blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit) {
+            // Sky solids draw pre-lit: the dome is 19 km across, the distance fog
+            // would paint it the clear colour (the black sky).
+            let sky = solid.name.starts_with("SKY");
+            if let Some(mesh) =
+                blackbox_scene::upload_solid(backend, solid, &lookup, if sky { Shading::Sky } else { Shading::Lit })
+            {
                 self.library.insert(solid.name_hash, mesh);
                 landed.push((solid.name_hash, mesh));
             }

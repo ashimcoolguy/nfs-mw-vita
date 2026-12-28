@@ -34,6 +34,11 @@ pub fn log_giant_solid(solid: &blackbox_solid::Solid) {
 /// plane and the distant city (the see-through-world void without them) — and need the
 /// render's distance fog, which the backend now provides.
 pub fn drawn(solid: &blackbox_solid::Solid) -> bool {
+    // SKY_SPECULAR textures `SKY_REFSKYSPECULARB`, dark grey and opaque: drawn in the
+    // player view it darkens the whole dome (the bevy renderer skips it too).
+    if solid.name == "SKY_SPECULAR" {
+        return false;
+    }
     !solid.name.starts_with("SHADOW_")
 }
 
@@ -153,11 +158,14 @@ fn upload_section(
         }
         // A template keeps its local vertices (the instance matrix completes the
         // placement); a directly drawn solid bakes its pivot, so the mesh — and with it
-        // the culling bounds — lands where the authors put it.
+        // the culling bounds — lands where the authors put it. Sky solids draw pre-lit:
+        // the dome is 19 km across, the distance fog would paint it the clear colour.
+        let sky = solid.name.starts_with("SKY");
+        let shading = if sky { Shading::Sky } else { Shading::Lit };
         let upload = if placed_by_scenery {
-            blackbox_scene::upload_solid(backend, solid, &lookup, Shading::Lit)
+            blackbox_scene::upload_solid(backend, solid, &lookup, shading)
         } else {
-            blackbox_scene::upload_solid_placed(backend, solid, &lookup, Shading::Lit)
+            blackbox_scene::upload_solid_placed(backend, solid, &lookup, shading)
         };
         if let Some(mesh) = upload {
             if !placed_by_scenery {

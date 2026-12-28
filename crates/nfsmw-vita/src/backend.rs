@@ -389,8 +389,11 @@ impl RenderBackend for VitaGlBackend {
                 // vertices' occlusion bytes; the car keeps its baked shading, except lit lamps,
                 // whose Prelit draws are unlit too.
                 sys::glColor4f(1.0, 1.0, 1.0, 1.0);
-                let full_bright =
-                    instance.emission >= 1.0 || mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Prelit);
+                let full_bright = instance.emission >= 1.0
+                    || mesh
+                        .draws
+                        .iter()
+                        .any(|d| matches!(d.shading, blackbox_gfx::Shading::Prelit | blackbox_gfx::Shading::Sky));
                 if full_bright {
                     sys::glDisableClientState(sys::GL_COLOR_ARRAY);
                 } else {
@@ -421,6 +424,14 @@ impl RenderBackend for VitaGlBackend {
 
                     sys::glEnable(sys::GL_TEXTURE_2D);
                     sys::glBindTexture(sys::GL_TEXTURE_2D, tex_id);
+
+                    // The sky domes (Shading::Sky) sit past any fog end — they draw
+                    // unlit AND unfogged, or the fog paints them the clear colour.
+                    if mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Sky) {
+                        sys::glDisable(sys::GL_FOG);
+                    } else {
+                        sys::glEnable(sys::GL_FOG);
+                    }
 
                     if matches!(blend, blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay) {
                         let mat_diff = [0.60f32, 0.65f32, 0.70f32, 0.50f32];
