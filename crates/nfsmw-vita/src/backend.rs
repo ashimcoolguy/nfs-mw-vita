@@ -407,7 +407,10 @@ impl RenderBackend for VitaGlBackend {
                 if pass == 0 {
                     sys::glMatrixMode(sys::GL_PROJECTION);
                     sys::glLoadMatrixf(proj_far.to_cols_array().as_ptr());
-                    sys::glDisable(sys::GL_FOG);
+                    // The pass's panoramas (PAN_*) are authored to dissolve into the
+                    // haze: they keep the fog here. The sky dome's draws disable it
+                    // themselves (Shading::Sky below).
+                    sys::glEnable(sys::GL_FOG);
                     sys::glDepthMask(0);
                 } else {
                     sys::glMatrixMode(sys::GL_PROJECTION);
