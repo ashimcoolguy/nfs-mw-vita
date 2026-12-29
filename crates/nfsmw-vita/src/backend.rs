@@ -493,10 +493,22 @@ impl RenderBackend for VitaGlBackend {
                         // unlit AND unfogged, or the fog paints them the clear colour.
                         if mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Sky) {
                             sys::glDisable(sys::GL_FOG);
-                            // One-shot probe: what does a Sky draw actually bind? Black
-                            // domes with a blue cap mean one group's texture samples black.
-                            static SKY_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                            if !SKY_PROBE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            // Per-texture probe: what does each Sky draw bind? Black
+                            // domes mean one sky solid's texture samples black (the
+                            // specular map is dark grey: as a diffuse it paints the dome
+                            // black). Every distinct texture handle logs once per run.
+                            static SKY_PROBED: [std::sync::atomic::AtomicU64; 48] = {
+                                #[allow(clippy::declare_interior_mutable_const)]
+                                const ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                [ZERO; 48]
+                            };
+                            let raw = draw.texture.map(|h| h.raw()).unwrap_or(0);
+                            let first = SKY_PROBED
+                                .get(raw / 64)
+                                .map(|w| w.fetch_or(1u64 << (raw % 64), std::sync::atomic::Ordering::Relaxed))
+                                .map(|prev| prev & (1u64 << (raw % 64)) == 0)
+                                .unwrap_or(false);
+                            if first {
                                 let resolved = actual_handle.is_some();
                                 let hidden_now = actual_handle.is_some_and(|h| self.hidden.contains(&(h.raw() as u32)));
                                 let redirected = draw.texture.and_then(|h| self.redirects.get(&h).copied());
