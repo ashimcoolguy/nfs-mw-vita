@@ -492,7 +492,15 @@ impl RenderBackend for VitaGlBackend {
                         // The sky domes (Shading::Sky) sit past any fog end — they draw
                         // unlit AND unfogged, or the fog paints them the clear colour.
                         if mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Sky) {
-                            sys::glDisable(sys::GL_FOG);
+                            // The sky domes (Shading::Sky) sit past any fog end and must draw
+                            // unfogged — but not by disabling GL_FOG: vitaGL's fixed-function
+                            // program for "fog off + mipmapped texture" samples black, and the
+                            // dome's textures are mipmapped (the sky went black with the mip
+                            // gate). Fog stays on, its range pushed past the dome; the dome
+                            // draws unfogged through the working variant. Restored after the draw.
+                            sys::glEnable(sys::GL_FOG);
+                            sys::glFogf(sys::GL_FOG_START, crate::render_setup::SKY_FOG_START);
+                            sys::glFogf(sys::GL_FOG_END, crate::render_setup::SKY_FOG_END);
                             // Per-texture probe: what does each Sky draw bind? Black
                             // domes mean one sky solid's texture samples black (the
                             // specular map is dark grey: as a diffuse it paints the dome
@@ -607,6 +615,10 @@ impl RenderBackend for VitaGlBackend {
                             sys::GL_UNSIGNED_SHORT,
                             index_offset,
                         );
+                        if sky_draw {
+                            sys::glFogf(sys::GL_FOG_START, crate::render_setup::FOG_START);
+                            sys::glFogf(sys::GL_FOG_END, crate::render_setup::FOG_END);
+                        }
                     }
 
                     sys::glDisableClientState(sys::GL_VERTEX_ARRAY);

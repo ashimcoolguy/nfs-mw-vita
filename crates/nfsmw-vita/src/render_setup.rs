@@ -7,6 +7,14 @@ use glam::{Mat4, Vec3};
 
 use crate::sys;
 
+/// Where the world's linear fog starts and ends, in metres.
+pub const FOG_START: f32 = 350.0;
+pub const FOG_END: f32 = 1500.0;
+/// The range the sky domes draw under: fog stays enabled (see `backend.rs`), but
+/// no dome vertex is this far, so nothing is fogged.
+pub const SKY_FOG_START: f32 = 1.0e7;
+pub const SKY_FOG_END: f32 = 1.0e8;
+
 /// Sets up the FFP lighting rig in view space: directional sun light with a two-sided
 /// model (undersides seen through gaps in the city get flipped normals, so they light
 /// like the front instead of rendering near-black). Fog stays off to prevent runtime
@@ -51,8 +59,8 @@ pub fn set_up_lighting(frame: &FrameParams) {
         let fog = [0.78f32, 0.80, 0.84, 1.0];
         sys::glFogfv(sys::GL_FOG_COLOR, fog.as_ptr());
         sys::glFogi(sys::GL_FOG_MODE, sys::GL_LINEAR);
-        sys::glFogf(sys::GL_FOG_START, 350.0);
-        sys::glFogf(sys::GL_FOG_END, 1500.0);
+        sys::glFogf(sys::GL_FOG_START, FOG_START);
+        sys::glFogf(sys::GL_FOG_END, FOG_END);
         sys::glEnable(sys::GL_FOG);
     }
 }
