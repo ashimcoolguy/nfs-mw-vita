@@ -176,6 +176,8 @@ fn upload_textures(backend: &mut dyn RenderBackend, model: &CarModel) -> HashMap
     for tex in model.textures.values() {
         if let Some(handle) = crate::texfix::upload(backend, tex) {
             out.insert(tex.name_hash, (handle, blackbox_scene::blend_mode(Some(tex))));
+        } else {
+            crate::log!("[NFSMW-VITA] car texture {} {:08X} upload FAILED", tex.name, tex.name_hash);
         }
     }
     out
