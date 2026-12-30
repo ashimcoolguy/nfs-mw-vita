@@ -169,8 +169,15 @@ impl TileStream {
         let Some(handle) = crate::texfix::upload(backend, &tex) else {
             // Out of VRAM for now: the next frame tries again, until the retry cap
             // gives up on it.
-            let tries = self.retries.entry(hash).or_insert(0);
+            let tries = self.retries.entry(hash).or_default();
             *tries += 1;
+            if *tries == 1 {
+                let dec0 = blackbox_tpk::decode_mip_rgba8(&tex, 0).map_or(0, |d| d.len());
+                crate::log!(
+                    "[NFSMW-VITA] bun: {hash:08X} {} {}x{} {:?} alpha={:?} mips={} data={} dec0={} first upload failed",
+                    tex.name, tex.width, tex.height, tex.format, tex.alpha_usage, tex.mip_levels, tex.data.len(), dec0
+                );
+            }
             if *tries >= MAX_RETRIES {
                 crate::log!("[NFSMW-VITA] bun: {hash:08X} upload failed {MAX_RETRIES} times, giving up");
                 self.dead.insert(hash);
