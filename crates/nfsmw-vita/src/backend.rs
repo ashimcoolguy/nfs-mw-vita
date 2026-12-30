@@ -475,16 +475,15 @@ impl RenderBackend for VitaGlBackend {
                         // The draw's baked blend is what its texture was when the mesh was
                         // created — possibly the grey stand-in's `Opaque`. A blend override
                         // from the resolved texture wins (shadow decals, cut-outs). Sky draws
-                        // go opaque regardless: their textures' gradient alpha is not
-                        // transparency, and blended the dome greys out over the clear colour.
+                        // keep their baked blend too: the clouds' and caps' RGB is pure white
+                        // with the cloud shape in the alpha channel (decoded:
+                        // SKY_*_CLOUDS_A alpha 0..181), so forcing Opaque painted the whole
+                        // dome white. The gradient's alpha is a uniform 255, so blending it
+                        // changes nothing.
                         let sky_draw = draw.shading == blackbox_gfx::Shading::Sky;
-                        let blend = if sky_draw {
-                            blackbox_gfx::BlendMode::Opaque
-                        } else {
-                            actual_handle
-                                .and_then(|h| self.blend_overrides.get(&(h.raw() as u32)).copied())
-                                .unwrap_or(draw.blend)
-                        };
+                        let blend = actual_handle
+                            .and_then(|h| self.blend_overrides.get(&(h.raw() as u32)).copied())
+                            .unwrap_or(draw.blend);
 
                         sys::glEnable(sys::GL_TEXTURE_2D);
                         sys::glBindTexture(sys::GL_TEXTURE_2D, tex_id);
