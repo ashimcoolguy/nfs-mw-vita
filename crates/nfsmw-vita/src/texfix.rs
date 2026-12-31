@@ -214,6 +214,18 @@ pub fn upload_gl(desc: &TextureDesc<'_>) -> u32 {
         );
         crate::sys::glTexParameteri(crate::sys::GL_TEXTURE_2D, crate::sys::GL_TEXTURE_WRAP_S, crate::sys::GL_REPEAT);
         crate::sys::glTexParameteri(crate::sys::GL_TEXTURE_2D, crate::sys::GL_TEXTURE_WRAP_T, crate::sys::GL_REPEAT);
+        // The GPU has no anisotropic filtering (vitaGL ignores it), so grazed surfaces —
+        // treeline panoramas, slopes — smear into stripes at the coarsest mip. A sharp
+        // LOD bias pulls the mip selection back toward the detailed levels. vitaGL's
+        // glTexParameteri takes the bias in raw units (it adds its own +31 GXM offset);
+        // a fixed-point value here overflows the 6-bit field and corrupts the texture.
+        if desc.mips.len() > 1 {
+            crate::sys::glTexParameteri(
+                crate::sys::GL_TEXTURE_2D,
+                crate::sys::GL_TEXTURE_LOD_BIAS,
+                -2,
+            );
+        }
 
         let mut w = desc.width as i32;
         let mut h = desc.height as i32;

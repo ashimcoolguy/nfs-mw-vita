@@ -104,6 +104,8 @@ pub const GL_COMPILE_STATUS: u32 = 0x8B81;
 pub const GL_LINK_STATUS: u32 = 0x8B82;
 pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+/// `GL_TEXTURE_LOD_BIAS`: shifts the mip selection toward sharper (negative) levels.
+pub const GL_TEXTURE_LOD_BIAS: u32 = 0x8501;
 pub const GL_LINEAR: i32 = 0x2601;
 pub const GL_NEAREST: i32 = 0x2600;
 pub const GL_LINEAR_MIPMAP_LINEAR: i32 = 0x2703;

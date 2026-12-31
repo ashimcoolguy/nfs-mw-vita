@@ -10,7 +10,16 @@ use super::{BundleSource, TileStream};
 /// The bundles a wanted hash is read from, read-priority order: the global bundles
 /// (small, they hold the Y0 pool and the world hashes) before the stream bundle, which
 /// covers everything the tiles ask for while driving.
-const SOURCES: [&str; 3] = ["GLOBAL/GLOBALB.BUN", "GLOBAL/InGameA.bun", "TRACKS/STREAML2RA.BUN"];
+const SOURCES: [&str; 5] = [
+    "GLOBAL/GLOBALB.BUN",
+    "GLOBAL/InGameA.bun",
+    "TRACKS/STREAML2RA.BUN",
+    // The extra pools go last: they only cover hashes the three above do not have.
+    // Ahead of them they shadow the proper variants (the car glass went grey — a
+    // different texture under the same hash won the priority race).
+    "GLOBAL/GLOBALA.BUN",
+    "GLOBAL/InGameB.bun",
+];
 
 /// Where the bundles' index caches live, beside the log.
 const CACHE_DIR: &str = "ux0:data/nfsmw";
