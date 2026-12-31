@@ -59,6 +59,7 @@ struct VitaTexture {
 
 #[derive(Debug)]
 struct VitaMesh {
+    label: String,
     vbo: u32,
     ibo: u32,
     /// Bounds sphere of the vertex data (center, radius), for the distance cull.
@@ -313,6 +314,7 @@ impl RenderBackend for VitaGlBackend {
 
         let handle_idx = self.meshes.len();
         self.meshes.push(Some(VitaMesh {
+            label: desc.label.to_string(),
             vbo,
             ibo,
             center,
