@@ -220,11 +220,7 @@ pub fn upload_gl(desc: &TextureDesc<'_>) -> u32 {
         // glTexParameteri takes the bias in raw units (it adds its own +31 GXM offset);
         // a fixed-point value here overflows the 6-bit field and corrupts the texture.
         if desc.mips.len() > 1 {
-            crate::sys::glTexParameteri(
-                crate::sys::GL_TEXTURE_2D,
-                crate::sys::GL_TEXTURE_LOD_BIAS,
-                -2,
-            );
+            crate::sys::glTexParameteri(crate::sys::GL_TEXTURE_2D, crate::sys::GL_TEXTURE_LOD_BIAS, -2);
         }
 
         let mut w = desc.width as i32;

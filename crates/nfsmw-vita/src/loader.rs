@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use blackbox_gfx::{BlendMode, Instance, InstanceKey, RenderBackend, Shading, TextureHandle};
 use game_install::GameDir;
 use glam::{Mat4, Vec3};
-use nfsmw_data::car::{self, CarModel, LoadOptions, Placement};
+use nfsmw_data::car::{self, CarModel, LightMaterial, LoadOptions, Placement};
 
 /// LOD A, the career-start hero M3 GTR preset (silver body, dark-blue stripes).
 /// The preset's parts live in the E46 file, so loads must name `BMWM3GTRE46`.
@@ -140,7 +140,12 @@ pub fn load_car(backend: &mut dyn RenderBackend, dir: &GameDir, car_name: &str) 
         if car::damage::is_corner_overlay(placement.slot) {
             continue;
         }
-        let Some(solid) = model.solids.get(&placement.solid) else { continue };
+        let Some(solid) = model.solids.get_mut(&placement.solid) else { continue };
+        // The game's light materials carry each group's real diffuse opacity (the
+        // WINDSHIELD glass: 0.40). The FFP path has no glossy pass, so the alpha is
+        // baked into the vertex colours before upload: GL_SRC_ALPHA then blends the
+        // glass at its true opacity instead of the texture's near-opaque 253.
+        bake_light_material_alpha(solid, &model.light_materials);
         // Texture lookup through the car's swap table (placeholders -> replacements, mirrored
         // caliper on left brakes), like scenes/car's `Lookup`. A lit lamp's housing draws
         // full-bright (the game's Emissive glossy) via the Prelit shading.
@@ -181,6 +186,40 @@ fn upload_textures(backend: &mut dyn RenderBackend, model: &CarModel) -> HashMap
         }
     }
     out
+}
+
+/// Bakes each group's light-material diffuse alpha into the solid's vertex colours (the
+/// game's glossy materials multiply the texture with it; FFP has no glossy pass). Groups
+/// whose light material is fully opaque or unknown keep their colours untouched. A vertex
+/// shared by several groups is scaled once: the first group's alpha wins.
+fn bake_light_material_alpha(solid: &mut blackbox_solid::Solid, light_materials: &HashMap<u32, LightMaterial>) {
+    let mut baked = vec![false; solid.vertices.len()];
+    for g in &solid.groups {
+        let alpha = match solid
+            .light_material_hashes
+            .get(usize::from(g.light_material))
+            .and_then(|h| light_materials.get(h))
+            .map(|m| m.diffuse_max_alpha)
+        {
+            Some(a) if a > 0.0 && a < 0.999 => a,
+            _ => continue,
+        };
+        let base = g.base_vertex as usize;
+        let first = g.first_index as usize;
+        let count = g.num_indices as usize;
+        if first + count > solid.indices.len() {
+            continue;
+        }
+        for &idx in &solid.indices[first..first + count] {
+            let vi = base + idx as usize;
+            if vi >= solid.vertices.len() || baked[vi] {
+                continue;
+            }
+            baked[vi] = true;
+            let a = solid.vertices[vi].color_bgra[3] as f32 / 255.0 * alpha * 255.0;
+            solid.vertices[vi].color_bgra[3] = a.round() as u8;
+        }
+    }
 }
 
 /// The car's materials: textures through the swap table, lit lamps drawn full-bright.
