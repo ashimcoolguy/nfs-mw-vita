@@ -27,20 +27,39 @@ impl Boundary {
 
     /// 0 inside, otherwise the distance to the nearest edge.
     pub fn distance_outside(&self, p: [f32; 2]) -> f32 {
+        self.distance_outside_sq(p).sqrt()
+    }
+
+    /// Squared distance from `p` to the bounding rectangle (0 when inside it). A
+    /// cheap lower bound on the edge distance, so the nearest-zone scan can skip a
+    /// boundary whose box is already farther than the best found: on the card the
+    /// full edge walk over every zone cost ~18 ms per frame at the pier.
+    pub fn bbox_distance_sq(&self, p: [f32; 2]) -> f32 {
+        let dx = (self.bbox_min[0] - p[0]).max(0.0).max(p[0] - self.bbox_max[0]);
+        let dy = (self.bbox_min[1] - p[1]).max(0.0).max(p[1] - self.bbox_max[1]);
+        dx * dx + dy * dy
+    }
+
+    /// 0 inside, otherwise the squared distance to the nearest edge (no `sqrt` per
+    /// edge: the per-vertex square root over the whole map was the frame cost).
+    pub fn distance_outside_sq(&self, p: [f32; 2]) -> f32 {
         if self.contains(p) {
             return 0.0;
         }
         let n = self.points.len();
-        (0..n).map(|i| segment_distance(p, self.points[i], self.points[(i + 1) % n])).fold(f32::INFINITY, f32::min)
+        if n == 0 {
+            return f32::INFINITY;
+        }
+        (0..n).map(|i| segment_distance_sq(p, self.points[i], self.points[(i + 1) % n])).fold(f32::INFINITY, f32::min)
     }
 }
 
-fn segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+fn segment_distance_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
     let len2 = ab[0] * ab[0] + ab[1] * ab[1];
     let t = if len2 > 0.0 { ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
     let d = [ap[0] - ab[0] * t, ap[1] - ab[1] * t];
-    (d[0] * d[0] + d[1] * d[1]).sqrt()
+    d[0] * d[0] + d[1] * d[1]
 }
 
 #[cfg(test)]

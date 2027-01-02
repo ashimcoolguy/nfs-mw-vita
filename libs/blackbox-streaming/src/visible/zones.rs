@@ -20,17 +20,23 @@ impl VisibleSections {
         let numbering = self.numbering();
         let mut best: Option<(i16, f32)> = None;
         for b in self.boundaries.iter().filter(|b| numbering.is_drivable(b.section) && filter(b.section)) {
+            // The box distance bounds the edge distance from below, so a boundary
+            // already farther than the best found cannot win (ties break on section
+            // number, which the box cannot rule out, hence `>` not `>=`).
+            if best.is_some_and(|(_, best_sq)| b.bbox_distance_sq(p) > best_sq) {
+                continue;
+            }
             if b.contains(p) {
                 best = Some((b.section, 0.0));
                 break;
             }
-            let d = b.distance_outside(p);
+            let d = b.distance_outside_sq(p);
             if best.is_none_or(|(s, bd)| d < bd || (d == bd && b.section < s)) {
                 best = Some((b.section, d));
             }
         }
         let (section, distance) = best?;
-        Some((self.drivable(section)?, distance))
+        Some((self.drivable(section)?, distance.sqrt()))
     }
 
     /// The first loading section that groups `zone` with other drivable sections.
@@ -44,8 +50,9 @@ impl VisibleSections {
     /// No duplicates; numbers may lack an entry in the streaming index.
     pub fn sections_to_load(&self, zone: i16) -> Vec<i16> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut add = |s: i16| {
-            if !out.contains(&s) {
+            if seen.insert(s) {
                 out.push(s);
             }
         };
