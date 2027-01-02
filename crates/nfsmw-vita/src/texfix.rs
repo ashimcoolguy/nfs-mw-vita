@@ -102,10 +102,14 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
     // - An INCOMPLETE chain samples black past its last level (the sky dome went
     //   black above the horizon): a gated texture's missing tail is synthesized down
     //   to 1x1, making the chain complete.
-    // - Punch-through textures stay out of the gate: the tail's decoder has no DXT1
-    //   1-bit alpha, so the synthesized levels would turn the fence's holes black.
+    // - DXT1 punch-through textures stay out of the gate: the tail's decoder has no DXT1
+    //   1-bit alpha, so the synthesized levels would turn the fence's holes black. DXT3/5
+    //   cut-outs (foliage, fences) carry real alpha and keep the chain, which removes the
+    //   speckled, broken branches the single-level sampling produced at distance.
     const MIP_LEVEL0: usize = 128 * 1024;
-    let big = t.alpha_usage != AlphaUsage::PunchThrough && mips[0].len() >= MIP_LEVEL0;
+    let punch_dxt1 = t.alpha_usage == AlphaUsage::PunchThrough && t.format == TpkFormat::Dxt1;
+    let cutout = t.alpha_usage == AlphaUsage::PunchThrough && !punch_dxt1;
+    let big = !punch_dxt1 && (mips[0].len() >= MIP_LEVEL0 || cutout);
     let mut width = t.width;
     let mut height = t.height;
     if !big {
@@ -122,6 +126,7 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
         let format = match format {
             PixelFormat::Bc1 => blackbox_tpk::PixelFormat::Dxt1,
             PixelFormat::Bc2 => blackbox_tpk::PixelFormat::Dxt3,
+            PixelFormat::Bc3 => blackbox_tpk::PixelFormat::Dxt5,
             _ => return None,
         };
         let last = mips.len() - 1;
