@@ -86,6 +86,9 @@ unsafe extern "C" {
     pub fn sceAudioOutOpenPort(port_type: i32, len: i32, freq: i32, mode: i32) -> i32;
     pub fn sceAudioOutReleasePort(port: i32) -> i32;
     pub fn sceAudioOutOutput(port: i32, buf: *const c_void) -> i32;
+    pub fn sceKernelGetThreadCurrentPriority() -> i32;
+    pub fn sceKernelGetThreadId() -> i32;
+    pub fn sceKernelChangeThreadPriority(thid: i32, priority: i32) -> i32;
 }
 
 // OpenGL ES 2.0 & vitaGL

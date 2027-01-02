@@ -21,7 +21,7 @@ const CAR_NAME: &str = "BMWM3GTRE46";
 /// The engine voice: main-thread controller plus the audio worker's shared mix slot.
 pub struct Audio {
     shared: Arc<Shared>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handles: Option<[std::thread::JoinHandle<()>; 2]>,
     tuning: CarSoundTuning,
     mixer: EngineMixer,
 }
@@ -80,7 +80,7 @@ impl Audio {
             dry: 1.0,
         };
         let shared = Arc::new(Shared::new(start_mix));
-        let Some(handle) = synth::spawn(shared.clone(), loops, start_mix) else {
+        let Some(handles) = synth::spawn(shared.clone(), loops, start_mix) else {
             return None;
         };
         crate::log!(
@@ -93,7 +93,7 @@ impl Audio {
             t0.elapsed().as_millis(),
             crate::sys::heap_info().fordblks >> 20,
         );
-        Some(Self { shared, handle: Some(handle), tuning, mixer })
+        Some(Self { shared, handles: Some(handles), tuning, mixer })
     }
 
     /// Resets the controller when entering the drive so a new session starts at idle.
@@ -153,8 +153,10 @@ impl Audio {
 impl Drop for Audio {
     fn drop(&mut self) {
         self.shared.close();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Some(handles) = self.handles.take() {
+            for handle in handles {
+                let _ = handle.join();
+            }
         }
     }
 }
