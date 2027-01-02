@@ -65,6 +65,9 @@ struct VitaMesh {
     /// Bounds sphere of the vertex data (center, radius), for the distance cull.
     center: [f32; 3],
     radius: f32,
+    /// Axis-aligned local bounds, for the near-panorama strip test.
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
     draws: Vec<DrawRange>,
     indices_count: usize,
     /// Background layer (the `PAN_*` panoramas): drawn without depth write, so world
@@ -348,6 +351,8 @@ impl RenderBackend for VitaGlBackend {
             ibo,
             center,
             radius,
+            bounds_min,
+            bounds_max,
             draws: desc.draws.clone(),
             indices_count: desc.indices.len(),
             backdrop: false,
@@ -468,7 +473,7 @@ impl RenderBackend for VitaGlBackend {
             // Textures never unbind elsewhere inside render, so the ids persist across
             // passes; the fog range flips only between sky and world draws.
             let mut bound_tex: u32 = u32::MAX;
-            let mut fog_sky: Option<bool> = None;
+            let mut fog_level: Option<u8> = None;
             let mut bound_vbo: u32 = u32::MAX;
             let mut bound_ibo: u32 = u32::MAX;
             let mut alpha_material = false;
@@ -483,6 +488,10 @@ impl RenderBackend for VitaGlBackend {
             let mut backdrop_draws_local = 0usize;
             sys::glEnableClientState(sys::GL_VERTEX_ARRAY);
             sys::glEnableClientState(sys::GL_TEXTURE_COORD_ARRAY);
+            // Sync the cache with the real GL state: the previous frame may have ended
+            // with the colour array enabled (the car), and the sky draws first assuming
+            // it is off — stale car colours darkened the cloud layer.
+            sys::glDisableClientState(sys::GL_COLOR_ARRAY);
             sys::glColor4f(1.0, 1.0, 1.0, 1.0);
             for pass in 0..2 {
                 if pass == 0 {
@@ -490,13 +499,21 @@ impl RenderBackend for VitaGlBackend {
                     sys::glLoadMatrixf(proj_far.to_cols_array().as_ptr());
                     // The pass's panoramas (PAN_*) are authored to dissolve into the
                     // haze: they keep the fog here. The sky dome's draws disable it
-                    // themselves (Shading::Sky below). The pass writes depth: without
-                    // it a wide backdrop drawn later paints straight over the building
-                    // backdrops drawn earlier (the white smear over the ticket office),
-                    // and the world pass still covers them — its geometry is closer.
+                    // themselves (Shading::Sky below). The pass writes depth so the
+                    // backdrops occlude each other correctly (without it a wide
+                    // backdrop drawn later paints straight over the building backdrops
+                    // drawn earlier — the white smear over the ticket office).
                     sys::glEnable(sys::GL_FOG);
                     sys::glDepthMask(1);
                 } else {
+                    // The backdrop layer is behind the world by definition: clear its
+                    // depth so the world always draws over it. The low-poly panorama
+                    // proxies (PAN_ISLAND_*, the coastal strips) span kilometres with
+                    // a handful of triangles, so some of their faces sit in front of
+                    // the detailed tiles and, sharing depth, painted stretched
+                    // backdrop texture over the real road and water.
+                    sys::glDepthMask(1);
+                    sys::glClear(sys::GL_DEPTH_BUFFER_BIT);
                     sys::glMatrixMode(sys::GL_PROJECTION);
                     sys::glLoadMatrixf(proj.to_cols_array().as_ptr());
                     sys::glEnable(sys::GL_FOG);
@@ -526,14 +543,61 @@ impl RenderBackend for VitaGlBackend {
                     // streamed geometry does not cover them — so only the scenery
                     // strips drop when close; far ones keep the horizon.
                     if pass == 0 && mesh.label.starts_with("PAN_") {
-                        let scenery_strip = mesh.label.contains("TERRAIN")
-                            || mesh.label.contains("MOUNTAINS")
-                            || mesh.label.contains("TREES");
-                        let c =
-                            instance.transform * glam::Vec4::new(mesh.center[0], mesh.center[1], mesh.center[2], 1.0);
-                        let dist = ((c[0] - eye[0]).powi(2) + (c[1] - eye[1]).powi(2) + (c[2] - eye[2]).powi(2)).sqrt();
-                        if scenery_strip && dist < 800.0 {
-                            continue;
+                        // Terrain panoramas are real ground (the harbor shipyard basin is
+                        // PAN_BOARDWALKTERRAIN / PAN_INDUSTRIALTERRAIN_01), so they stay.
+                        // The mountain and tree walls are the low-poly strips that read as
+                        // stretched walls up close: drop them when their nearest point is
+                        // inside the fog-free zone.
+                        let scenery_strip = mesh.label.contains("MOUNTAINS") || mesh.label.contains("TREES");
+                        if scenery_strip {
+                            let mut near = [f32::MAX; 3];
+                            for a in 0..2 {
+                                for b in 0..2 {
+                                    for c in 0..2 {
+                                        let p = instance.transform
+                                            * glam::Vec4::new(
+                                                if a == 0 { mesh.bounds_min[0] } else { mesh.bounds_max[0] },
+                                                if b == 0 { mesh.bounds_min[1] } else { mesh.bounds_max[1] },
+                                                if c == 0 { mesh.bounds_min[2] } else { mesh.bounds_max[2] },
+                                                1.0,
+                                            );
+                                        for k in 0..3 {
+                                            near[k] = near[k].min(p[k]);
+                                        }
+                                    }
+                                }
+                            }
+                            let mut far = [f32::MIN; 3];
+                            for a in 0..2 {
+                                for b in 0..2 {
+                                    for c in 0..2 {
+                                        let p = instance.transform
+                                            * glam::Vec4::new(
+                                                if a == 0 { mesh.bounds_min[0] } else { mesh.bounds_max[0] },
+                                                if b == 0 { mesh.bounds_min[1] } else { mesh.bounds_max[1] },
+                                                if c == 0 { mesh.bounds_min[2] } else { mesh.bounds_max[2] },
+                                                1.0,
+                                            );
+                                        for k in 0..3 {
+                                            far[k] = far[k].max(p[k]);
+                                        }
+                                    }
+                                }
+                            }
+                            let mut d2 = 0.0f32;
+                            for k in 0..3 {
+                                let v = if eye[k] < near[k] {
+                                    near[k] - eye[k]
+                                } else if eye[k] > far[k] {
+                                    eye[k] - far[k]
+                                } else {
+                                    0.0
+                                };
+                                d2 += v * v;
+                            }
+                            if d2 < 800.0 * 800.0 {
+                                continue;
+                            }
                         }
                     }
                     sys::glMatrixMode(sys::GL_MODELVIEW);
@@ -604,20 +668,33 @@ impl RenderBackend for VitaGlBackend {
                         // The sky domes (Shading::Sky) sit past any fog end — they draw
                         // unlit AND unfogged, or the fog paints them the clear colour.
                         // The fog range flips only when it actually changes: a repeat
-                        // call re-runs the driver's fixed-function recompile.
-                        if has_sky {
+                        // call re-runs the driver's fixed-function recompile. Three
+                        // levels: 0 world, 1 backdrop panorama, 2 sky dome.
+                        let want_fog = if has_sky {
+                            2
+                        } else if pass == 0 {
+                            1
+                        } else {
+                            0
+                        };
+                        if fog_level != Some(want_fog) {
                             // The sky domes (Shading::Sky) sit past any fog end and must draw
                             // unfogged — but not by disabling GL_FOG: vitaGL's fixed-function
                             // program for "fog off + mipmapped texture" samples black, and the
                             // dome's textures are mipmapped (the sky went black with the mip
                             // gate). Fog stays on, its range pushed past the dome; the dome
                             // draws unfogged through the working variant. Restored after the draw.
-                            if fog_sky != Some(true) {
-                                sys::glEnable(sys::GL_FOG);
-                                sys::glFogf(sys::GL_FOG_START, crate::render_setup::SKY_FOG_START);
-                                sys::glFogf(sys::GL_FOG_END, crate::render_setup::SKY_FOG_END);
-                                fog_sky = Some(true);
-                            }
+                            let (start, end) = match want_fog {
+                                2 => (crate::render_setup::SKY_FOG_START, crate::render_setup::SKY_FOG_END),
+                                1 => (crate::render_setup::BACKDROP_FOG_START, crate::render_setup::BACKDROP_FOG_END),
+                                _ => (crate::render_setup::FOG_START, crate::render_setup::FOG_END),
+                            };
+                            sys::glEnable(sys::GL_FOG);
+                            sys::glFogf(sys::GL_FOG_START, start);
+                            sys::glFogf(sys::GL_FOG_END, end);
+                            fog_level = Some(want_fog);
+                        }
+                        if has_sky {
                             // Per-texture probe: what does each Sky draw bind? Black
                             // domes mean one sky solid's texture samples black (the
                             // specular map is dark grey: as a diffuse it paints the dome
@@ -649,14 +726,6 @@ impl RenderBackend for VitaGlBackend {
                                     sys::glGetError(),
                                 );
                             }
-                        } else if fog_sky != Some(false) {
-                            // Restore the world fog range after a sky draw: the enable
-                            // alone left the sky's pushed range on every world draw
-                            // that followed it in the pass.
-                            sys::glEnable(sys::GL_FOG);
-                            sys::glFogf(sys::GL_FOG_START, crate::render_setup::FOG_START);
-                            sys::glFogf(sys::GL_FOG_END, crate::render_setup::FOG_END);
-                            fog_sky = Some(false);
                         }
 
                         if matches!(blend, blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay)

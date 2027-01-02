@@ -396,7 +396,7 @@ fn main() {
             },
             camera_position: camera_pos,
             light_dir: Vec3::new(-0.4, -0.3, -1.0).normalize(),
-            clear_color: [0.15, 0.13, 0.10],
+            clear_color: [0.38, 0.57, 0.83],
             fog: None,
             scattering: None,
             surface_light: None,

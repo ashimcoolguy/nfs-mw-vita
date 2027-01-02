@@ -14,8 +14,16 @@ pub const FOG_START: f32 = 350.0;
 pub const FOG_END: f32 = 1300.0;
 /// The range the sky domes draw under: fog stays enabled (see `backend.rs`), but
 /// no dome vertex is this far, so nothing is fogged.
-pub const SKY_FOG_START: f32 = 1.0e7;
-pub const SKY_FOG_END: f32 = 1.0e8;
+// Kept inside the range the fixed-function fog stage handles on hardware (a huge
+// 1e7/1e8 pair overflowed and fogged the whole dome to the fog colour). The dome's
+// farthest vertex is ~14 km from the player.
+pub const SKY_FOG_START: f32 = 20000.0;
+pub const SKY_FOG_END: f32 = 40000.0;
+/// The backdrop pass's own range: the `PAN_*` panoramas (islands, hills, the ocean
+/// plane) span kilometres, so the world's 1.3 km fog end turned every one of them
+/// into a flat wall of haze colour. They dissolve into the horizon out near the dome.
+pub const BACKDROP_FOG_START: f32 = 1500.0;
+pub const BACKDROP_FOG_END: f32 = 12000.0;
 
 /// Sets up the FFP lighting rig in view space: directional sun light with a two-sided
 /// model (undersides seen through gaps in the city get flipped normals, so they light
