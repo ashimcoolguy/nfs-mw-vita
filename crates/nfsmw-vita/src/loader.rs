@@ -191,8 +191,11 @@ fn upload_textures(backend: &mut dyn RenderBackend, model: &CarModel) -> HashMap
 /// Bakes each group's light-material diffuse alpha into the solid's vertex colours (the
 /// game's glossy materials multiply the texture with it; FFP has no glossy pass). Groups
 /// whose light material is fully opaque or unknown keep their colours untouched. A vertex
-/// shared by several groups is scaled once: the first group's alpha wins.
+/// shared by several groups is scaled once: the first group's alpha wins. Glass groups
+/// also get their RGB halved: at the game's 0.40 opacity the dark glass reads clearly
+/// against a bright sky, where texture alpha alone washes the window out.
 fn bake_light_material_alpha(solid: &mut blackbox_solid::Solid, light_materials: &HashMap<u32, LightMaterial>) {
+    const GLASS_TINT: f32 = 0.55;
     let mut baked = vec![false; solid.vertices.len()];
     for g in &solid.groups {
         let alpha = match solid
@@ -216,8 +219,12 @@ fn bake_light_material_alpha(solid: &mut blackbox_solid::Solid, light_materials:
                 continue;
             }
             baked[vi] = true;
-            let a = solid.vertices[vi].color_bgra[3] as f32 / 255.0 * alpha * 255.0;
-            solid.vertices[vi].color_bgra[3] = a.round() as u8;
+            let v = &mut solid.vertices[vi];
+            let a = v.color_bgra[3] as f32 / 255.0 * alpha * 255.0;
+            v.color_bgra[3] = a.round() as u8;
+            for c in &mut v.color_bgra[..3] {
+                *c = (*c as f32 * GLASS_TINT).round() as u8;
+            }
         }
     }
 }
