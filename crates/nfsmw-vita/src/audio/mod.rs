@@ -80,9 +80,7 @@ impl Audio {
             dry: 1.0,
         };
         let shared = Arc::new(Shared::new(start_mix));
-        let Some(handles) = synth::spawn(shared.clone(), loops, start_mix) else {
-            return None;
-        };
+        let handles = synth::spawn(shared.clone(), loops, start_mix)?;
         crate::log!(
             "[NFSMW-VITA] audio: {} engine {} accel={} ({accel_min:.0}..{:.0} Hz) decel={} in {} ms, heap_free={}M",
             sound.car,

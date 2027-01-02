@@ -191,8 +191,7 @@ fn run_output(shared: Arc<Shared>, ready: Receiver<Vec<i16>>, recycle: SyncSende
         unsafe { crate::sys::sceKernelGetThreadCurrentPriority() }
     );
     let (mut blocks, mut sum_us, mut max_us) = (0u64, 0u64, 0u64);
-    loop {
-        let Ok(buf) = ready.recv() else { break };
+    while let Ok(buf) = ready.recv() {
         let t0 = unsafe { crate::sys::sceKernelGetSystemTimeWide() };
         let res = unsafe { crate::sys::sceAudioOutOutput(port, buf.as_ptr().cast()) };
         let us = unsafe { crate::sys::sceKernelGetSystemTimeWide() } - t0;
@@ -247,7 +246,7 @@ impl Synth {
         let dt = 1.0 / f64::from(SAMPLE_RATE);
         let cutoff = if mix.low_pass_hz.is_finite() { mix.low_pass_hz.clamp(0.0, 25_000.0) } else { 25_000.0 };
         self.filter.set(cutoff, SAMPLE_RATE as f32);
-        for frame in out.chunks_exact_mut(2) {
+        for frame in out.as_chunks_mut::<2>().0 {
             let mut sample = self.accel.sample(mix.accel, dt);
             if let Some(decel) = self.decel.as_mut() {
                 sample += decel.sample(mix.decel, dt);
