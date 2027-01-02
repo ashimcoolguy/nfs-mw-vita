@@ -28,6 +28,24 @@ pub fn upload(backend: &mut dyn RenderBackend, t: &Texture) -> Option<TextureHan
     upload_predecoded(backend, t, None)
 }
 
+/// Top-level byte size above which a texture comes up from its second mip instead:
+/// the resident papers' full-size single levels crowded the CDRAM pool out (~96 MiB
+/// of papers over a ~70 MiB pool — the drive sat at the shed watermark, streaming one
+/// tile load and one unload per frame, at 10 fps). Dropping the top level cuts every
+/// resident texture 4x (256x256 BC1 ships as 128x128, 16 KiB); close-up reads one
+/// mip blurrier, and the eye takes it at play speeds. The few big, eye-minified
+/// papers (ground, cliffs, sky) keep their chain through `MIP_LEVEL0`.
+const TOP_LEVEL: usize = 64 * 1024;
+
+/// Applies [`TOP_LEVEL`]: discards a texture's biggest level and halves the dims.
+fn drop_top_level(t: &Texture, mips: &mut Vec<Vec<u8>>, width: &mut u32, height: &mut u32) {
+    if mips.len() >= 2 && mips[0].len() >= TOP_LEVEL {
+        mips.remove(0);
+        *width = (t.width >> 1).max(1);
+        *height = (t.height >> 1).max(1);
+    }
+}
+
 /// Like [`upload`]; the pre-decoded level 0 is unused (the native path keeps the
 /// compressed data, the punch-through path re-decodes every level).
 pub fn upload_predecoded(
@@ -88,7 +106,16 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
     //   1-bit alpha, so the synthesized levels would turn the fence's holes black.
     const MIP_LEVEL0: usize = 128 * 1024;
     let big = t.alpha_usage != AlphaUsage::PunchThrough && mips[0].len() >= MIP_LEVEL0;
+    let mut width = t.width;
+    let mut height = t.height;
     if !big {
+        // One level only; when the full-size level is a pool hog it comes up from the
+        // second mip instead (see `TOP_LEVEL`), so the texture ships half-sized.
+        if mips.len() >= 2 && mips[0].len() >= TOP_LEVEL {
+            mips.remove(0);
+            width = (t.width >> 1).max(1);
+            height = (t.height >> 1).max(1);
+        }
         mips.truncate(1);
     }
     if big && mips.len() < full as usize {
@@ -122,7 +149,7 @@ fn upload_native(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Texture
         return None;
     }
     let refs: Vec<&[u8]> = mips.iter().map(|m| &m[..]).collect();
-    Some(backend.create_texture(&TextureDesc { label: &t.name, width: t.width, height: t.height, format, mips: refs }))
+    Some(backend.create_texture(&TextureDesc { label: &t.name, width, height, format, mips: refs }))
 }
 
 /// Punch-through and exotic formats decode to RGBA8, the alpha threshold baked into
@@ -155,21 +182,18 @@ fn upload_decoded(backend: &mut dyn RenderBackend, t: &Texture) -> Option<Textur
     if mips.is_empty() {
         return None;
     }
+    let mut width = t.width;
+    let mut height = t.height;
+    drop_top_level(t, &mut mips, &mut width, &mut height);
     if mips.len() > 1 {
         let last = mips.len() - 1;
-        let tiny = (t.width >> last).max(1) == 1 && (t.height >> last).max(1) == 1;
+        let tiny = (width >> last).max(1) == 1 && (height >> last).max(1) == 1;
         if !tiny {
             mips.truncate(1);
         }
     }
     let refs: Vec<&[u8]> = mips.iter().map(|m| &m[..]).collect();
-    Some(backend.create_texture(&TextureDesc {
-        label: &t.name,
-        width: t.width,
-        height: t.height,
-        format: PixelFormat::Rgba8,
-        mips: refs,
-    }))
+    Some(backend.create_texture(&TextureDesc { label: &t.name, width, height, format: PixelFormat::Rgba8, mips: refs }))
 }
 
 /// The GL error of the last call, named, or `None` for `GL_NO_ERROR`. Uploads run in a

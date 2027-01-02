@@ -2,47 +2,45 @@
 //! sections (the X0 mesh library, the Y0 texture pool) stay resident once; the map tiles
 //! come and go with the car, in small batches so a frame never hitches.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
 use blackbox_gfx::{BlendMode, Instance, MeshHandle, RenderBackend, Shading, TextureHandle};
 use game_install::GameDir;
-use nfsmw_data::world::{SectionData, WorldIndex, load_section, parse_section};
+use nfsmw_data::world::{SectionData, Streamer, StreamerEvent, WorldIndex, load_section, parse_section};
 
 use crate::drive::{PendingScenery, upload_tile};
 use bun::BundleSource;
 use grey::drop_grey_groups;
 
-/// Free VRAM below which an unreferenced stream-bun texture is unloaded with its tile
-/// instead of staying for the drive. The pool is 96 MiB; the spawn's textures fill
-/// most of it, and the first tile batch after that needs room for its meshes.
-const VRAM_LOW: usize = 8 * 1024 * 1024;
-
-/// VRAM below which streaming shrinks the resident radius: the GL pool ran to
-/// 5 MiB free once — the driver thrashes, and the pool's low-water destruction
-/// starts killing textures meshes still sample (the white buildings).
+/// VRAM below which streaming stands down: `update` loads nothing and `unload_stale`
+/// sheds refs-free bun textures until the pool recovers. Loading into a low pool
+/// re-buys what an unload just freed (roads are shared by every zone), and the pair
+/// chases its tail at the watermark forever (the 15 fps drive). The pool is 96 MiB;
+/// the spawn's textures fill most of it, and the first tile batch after that needs
+/// room for its meshes.
 const VRAM_PRESSURE: usize = 16 * 1024 * 1024;
 
-/// The resident radius under VRAM pressure, metres: tiles beyond it unload even
-/// though the zone list wants them — the pool cannot hold the whole two-kilometre
-/// radius on top of the library. Unload beyond the larger radius, load within the
-/// smaller: hysteresis so a boundary tile cannot churn (unload one frame, reload
-/// the next).
-const UNLOAD_RADIUS: f32 = 950.0;
-const LOAD_RADIUS: f32 = 900.0;
+/// The load radius under VRAM pressure, metres: only tiles this close load while the
+/// pool sheds — the road under the wheels stays, the horizon waits for recovery.
+/// Unload beyond a larger radius than the load one: hysteresis so a boundary tile
+/// cannot churn (unload one frame, reload the next).
+const SHED_LOAD: f32 = 300.0;
+/// The unload radius under VRAM pressure: sheds faster than the normal hysteresis so
+/// the pool recovers in a few frames instead of a few zones.
+const SHED_UNLOAD: f32 = 650.0;
 
-/// Time one frame gives to reading the X0 library's bytes off the card. The section is
-/// 18.7 MB; sliced reads keep every frame under the budget instead of one 40 s stall.
-const LIB_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
-/// Time one frame gives to uploading library solids (one `upload_solid` is ~10 ms of
-/// driver time on hardware; 2330 of them were the spawn's 39 s hitch).
-const LIB_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
+/// The frame's single streaming budget, shared by the bun uploads, the library's
+/// read/parse/upload steps and the tile loads: the per-stage budgets (12 + 25 + 20 +
+/// 30 ms) used to stack into 70 ms frames — the whole frame was streaming, and the
+/// drive sat at 12 fps however little was drawn.
+pub const STREAM_BUDGET: std::time::Duration = std::time::Duration::from_millis(30);
 /// The library read slices per frame step: 64 KiB keeps one card read a short frame
 /// even at the slowest card speeds; the budget loop just stops early on fast cards.
 const LIB_SLICE: u64 = 64 * 1024;
 
 /// The X0 library's progressive load: read its bytes in slices, parse once, then upload
-/// its solids a few per frame with [`LIB_BUDGET`], finishing with Z0's sky. The tiles
+/// its solids a few per frame within the frame's [`STREAM_BUDGET`], finishing with Z0's sky. The tiles
 /// stream in meanwhile and register [`PendingScenery`] for library meshes not uploaded
 /// yet; [`TileStream::poll_shared`] splices those in as their meshes arrive.
 enum SharedLoad {
@@ -81,6 +79,10 @@ mod grey;
 pub struct TileStream {
     pub index: WorldIndex,
     dir: GameDir,
+    /// The stream bun held open across loads: every load seeks to its own section.
+    /// Reopening per load churns an fd pair per tile — the pattern the Vita3K host
+    /// SIGSEGVs on.
+    bun: Option<std::fs::File>,
     /// Every resident texture hash: GPU handle and blend mode.
     materials: HashMap<u32, (TextureHandle, BlendMode)>,
     /// Hashes drawing the 4x4 grey stand-in (never found in any source so far).
@@ -119,8 +121,36 @@ pub struct TileStream {
     /// The X0 library's progressive load, advanced once per frame by
     /// [`TileStream::poll_shared`].
     shared: SharedLoad,
+    /// The shared sets after the X0 library, Z0's sky first: the PC keeps every
+    /// non-spatial section resident, and the tiles' scenery references meshes from
+    /// the V sets (city buildings, props). Each loads through the same progressive
+    /// read as the library.
+    extra_shared: Vec<usize>,
     /// Library solids uploaded so far, for the Frame log's pacing.
     lib_uploaded: usize,
+    /// The zone whose section list [`Self::zone_sections`] last built: the lists are
+    /// long and the O(n^2) dedup made every rebuild milliseconds, while update and the
+    /// four unload calls asked again and again every frame.
+    zone_cache: Option<(i16, Vec<usize>)>,
+    /// The last point the zone was looked up at: `drivable_at` walks the map's
+    /// boundary polygons, so asking again for the same spot (a parked car asks five
+    /// times a frame) is pure cost.
+    zone_query: Option<(f32, f32, Option<i16>)>,
+    /// Per-phase time inside `update`/`unload_stale` (µs): 0 mem, 1 zone(upd),
+    /// 2 near, 3 load, 4 zone(unl), 5 scan(unl), 6 destroy(unl).
+    pub prof: [u64; 8],
+    /// The background section loader: card reads and parses run off the main thread
+    /// so a slow tile never stalls a frame.
+    loader: Option<Streamer>,
+    /// Tiles requested from [`Self::loader`] and not answered yet.
+    in_flight: HashSet<usize>,
+    /// Parsed tiles delivered by the loader, waiting for their GL upload.
+    ready: std::collections::VecDeque<Box<SectionData>>,
+    /// Tiles whose `load_section` failed, by attempt count: a tile the card cannot
+    /// deliver was retried every frame (up to the batch), burning card reads for
+    /// nothing. Three failures mark it failed for good.
+    load_retries: HashMap<usize, u8>,
+    load_failed: std::collections::HashSet<usize>,
 }
 
 struct Tile {
@@ -168,6 +198,7 @@ impl TileStream {
         let mut stream = Self {
             index,
             dir: dir.clone(),
+            bun: None,
             materials: HashMap::new(),
             grey: std::collections::HashSet::new(),
             library: HashMap::new(),
@@ -182,35 +213,97 @@ impl TileStream {
             bun_uploaded: 0,
             sources: Vec::new(),
             shared: SharedLoad::Done,
+            extra_shared: Vec::new(),
             lib_uploaded: 0,
+            zone_cache: None,
+            zone_query: None,
+            prof: [0; 8],
+            load_retries: HashMap::new(),
+            load_failed: std::collections::HashSet::new(),
+            loader: None,
+            in_flight: HashSet::new(),
+            ready: std::collections::VecDeque::new(),
         };
+        // One worker: the card serves reads one at a time anyway, and a second
+        // thread would only double the memory a tile in flight holds.
+        let stream_path = stream.dir.root().join(&stream.index.stream_file);
+        let sections = stream.index.sections.clone();
+        let loader = Streamer::spawn(stream_path, sections, 1);
+        // The UV repair runs on the worker, not in the frame's upload step.
+        loader.set_prepare(Box::new(|data: &mut SectionData| {
+            for solid in &mut data.solids {
+                blackbox_scene::repair_world_uvs(solid, 16.0);
+            }
+        }));
+        stream.loader = Some(loader);
         stream.start_shared();
         Some(stream)
     }
 
     /// Starts the shared sections' progressive load: X0 first (the tiles' external
-    /// meshes), Z0's sky last. Nothing reads off the card here — the first frame after
-    /// the spawn must not stall.
+    /// meshes), then every other shared set — Z0's sky leading the V sets (the city
+    /// buildings and props the tiles' scenery references; the PC keeps every
+    /// non-spatial section resident). Nothing reads off the card here — the first
+    /// frame after the spawn must not stall.
     fn start_shared(&mut self) {
-        self.shared = match self.section_by_number(2400) {
+        let x0 = self.section_by_number(2400);
+        let z0 = self.section_by_number(2600);
+        // Every shared set that is neither the X0 library nor a texture pool (the Y
+        // sets upload through the stream bun, not here). Z0's sky goes first.
+        let mut rest: Vec<usize> = self
+            .index
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| !s.is_spatial() && !s.name.starts_with('Y') && Some(i) != x0 && Some(i) != z0)
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(z0) = z0 {
+            rest.insert(0, z0);
+        }
+        self.extra_shared = rest;
+        self.shared = match x0 {
             Some(section) => {
-                let sect = &self.index.sections[section];
-                let Ok(file) = std::fs::File::open(self.dir.root().join(&self.index.stream_file)) else {
+                let size = self.index.sections[section].size as usize;
+                let Some(file) = self.take_stream() else {
                     return;
                 };
-                SharedLoad::Read { section, file, buf: Vec::with_capacity(sect.size as usize) }
+                SharedLoad::Read { section, file, buf: Vec::with_capacity(size) }
             }
-            None => SharedLoad::Done,
+            None => SharedLoad::Sky,
         };
     }
 
+    /// The stream bun, opened on first use and kept for the streamer's lifetime:
+    /// every load seeks to its own section, so one handle serves them all.
+    fn stream_handle(&mut self) -> Option<&mut std::fs::File> {
+        if self.bun.is_none() {
+            self.bun = std::fs::File::open(self.dir.root().join(&self.index.stream_file)).ok();
+        }
+        self.bun.as_mut()
+    }
+
+    /// An owned stream bun handle, for callers that hold the file across frames
+    /// (the shared sets' sliced reads); the next [`Self::stream_handle`] reopens.
+    fn take_stream(&mut self) -> Option<std::fs::File> {
+        self.stream_handle();
+        self.bun.take()
+    }
     /// Advances the X0 library's progressive load by one frame's budget: sliced reads
     /// off the card, one parse, then a few solids uploaded per frame, ending with Z0's
     /// sky. Tiles that streamed in earlier registered [`PendingScenery`] for meshes not
     /// uploaded yet; every freshly uploaded mesh splices its waiters into the tile's
     /// block in the scene's world list (later blocks shift, as an unload's drain does).
     /// Called once per frame; a no-op once [`SharedLoad::Done`].
-    pub fn poll_shared(&mut self, backend: &mut dyn RenderBackend, world: &mut Vec<Instance>) {
+    /// Advances the library/shared-set load one step, bounded by the frame's single
+    /// streaming `deadline` (shared with the bun uploads and tile loads — the
+    /// per-stage budgets stacked into 70 ms frames).
+    pub fn poll_shared(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        world: &mut Vec<Instance>,
+        deadline: std::time::Instant,
+    ) {
         let state = std::mem::replace(&mut self.shared, SharedLoad::Done);
         match state {
             SharedLoad::Done => {}
@@ -222,7 +315,7 @@ impl TileStream {
                 }
                 let before = buf.len() as u64;
                 let started = std::time::Instant::now();
-                while std::time::Instant::now().duration_since(started) < LIB_READ_BUDGET {
+                while std::time::Instant::now() < deadline {
                     let want = size - buf.len() as u64;
                     if want == 0 {
                         break;
@@ -235,8 +328,9 @@ impl TileStream {
                 }
                 if buf.len() as u64 >= size {
                     crate::log!(
-                        "[NFSMW-VITA] library read: {} KiB in {} ms",
+                        "[NFSMW-VITA] library read: {} KiB ({}) in {} ms",
                         buf.len() >> 10,
+                        self.index.sections[section].name,
                         started.elapsed().as_millis()
                     );
                     self.shared = SharedLoad::Parse { section, buf };
@@ -254,6 +348,12 @@ impl TileStream {
                 }
             }
             SharedLoad::Parse { section, buf } => {
+                // The parse is one unsplittable step: past the deadline it waits for
+                // the next frame instead of stretching this one.
+                if std::time::Instant::now() > deadline {
+                    self.shared = SharedLoad::Parse { section, buf };
+                    return;
+                }
                 let started = std::time::Instant::now();
                 let data = match parse_section(section, &buf) {
                     Ok(data) => data,
@@ -267,27 +367,55 @@ impl TileStream {
                 self.shared = SharedLoad::Upload { data: Box::new(data), next: 0, uploaded_ms: 0, count: 0 };
             }
             SharedLoad::Upload { .. } => {
+                // Past the deadline a skipped call leaves the state intact: running
+                // `prepare_and_upload_shared` with no upload time re-prepared the
+                // library every frame (126 ms of `next == 0` work, 929 refs re-added
+                // per frame — refs ran to 88k and the frame to 5 fps).
+                if std::time::Instant::now() > deadline {
+                    self.shared = state;
+                    return;
+                }
                 self.shared = state;
-                self.prepare_and_upload_shared(backend, world);
+                self.prepare_and_upload_shared(backend, world, deadline);
             }
             SharedLoad::Sky => {
+                // Z0's sky first, then every other shared set (the V city sets) through
+                // the same progressive read as the library, one per Sky entry.
+                let Some(&section) = self.extra_shared.first() else {
+                    self.shared = SharedLoad::Done;
+                    return;
+                };
+                self.extra_shared.remove(0);
+                if Some(section) != self.section_by_number(2600) {
+                    let sect = self.index.sections[section].clone();
+                    let Some(file) = self.take_stream() else {
+                        self.shared = SharedLoad::Sky;
+                        return;
+                    };
+                    crate::log!("[NFSMW-VITA] shared set {} ({} KiB)", sect.name, sect.size >> 10);
+                    self.shared = SharedLoad::Read { section, file, buf: Vec::with_capacity(sect.size as usize) };
+                    return;
+                }
                 let started = std::time::Instant::now();
-                let Some(z0) = self.section_by_number(2600) else {
-                    self.shared = SharedLoad::Done;
+                let Some(mut file) = self.take_stream() else {
+                    self.shared = SharedLoad::Sky;
                     return;
                 };
-                let Ok(mut file) = std::fs::File::open(self.dir.root().join(&self.index.stream_file)) else {
-                    self.shared = SharedLoad::Done;
-                    return;
-                };
-                let Ok(data) = load_section(&mut file, z0, &self.index.sections[z0]) else {
-                    self.shared = SharedLoad::Done;
+                let Ok(data) = load_section(&mut file, section, &self.index.sections[section]) else {
+                    self.shared = SharedLoad::Sky;
                     return;
                 };
                 let empty = HashMap::new();
                 let mut dropped = Vec::new();
-                let (placed, hidden) =
-                    crate::drive::place_scenery(&data, &empty, &self.library, &mut self.shared_instances, &mut dropped);
+                let mut sky_placed_keys = HashSet::new();
+                let (placed, hidden) = crate::drive::place_scenery(
+                    &data,
+                    &empty,
+                    &self.library,
+                    &mut self.shared_instances,
+                    &mut dropped,
+                    &mut sky_placed_keys,
+                );
                 crate::log!(
                     "[NFSMW-VITA] sky: {placed} placed, {hidden} view-hidden of {} in {} ms",
                     data.scenery.iter().map(|s| s.instances.len()).sum::<usize>(),
@@ -303,16 +431,21 @@ impl TileStream {
                         tile.scene_base += n;
                     }
                 }
-                self.shared = SharedLoad::Done;
+                self.shared = SharedLoad::Sky;
             }
         }
     }
 
     /// The upload state's body, split out so `self` is not borrowed by the `match`.
     /// Prepares the parsed library (the wanted textures, the UV repair, the grey-group
-    /// drop) on its first frame, then uploads solids within [`LIB_BUDGET`], resolving
+    /// drop) on its first frame, then uploads solids within the frame's streaming
     /// pending scenery as each mesh lands.
-    fn prepare_and_upload_shared(&mut self, backend: &mut dyn RenderBackend, world: &mut Vec<Instance>) {
+    fn prepare_and_upload_shared(
+        &mut self,
+        backend: &mut dyn RenderBackend,
+        world: &mut Vec<Instance>,
+        deadline: std::time::Instant,
+    ) {
         let SharedLoad::Upload { mut data, mut next, mut uploaded_ms, mut count } =
             std::mem::replace(&mut self.shared, SharedLoad::Done)
         else {
@@ -355,10 +488,13 @@ impl TileStream {
                 started.elapsed().as_millis()
             );
         }
-        let deadline = std::time::Instant::now() + LIB_BUDGET;
         let started = std::time::Instant::now();
         let mut landed: Vec<(u32, MeshHandle)> = Vec::new();
-        while next < data.solids.len() && std::time::Instant::now() < deadline {
+        // The first solid always attempts, deadline or not: `next` must move off zero,
+        // or the next frame's `next == 0` branch re-prepares the whole library.
+        let mut attempted = 0usize;
+        while next < data.solids.len() && (attempted == 0 || std::time::Instant::now() < deadline) {
+            attempted += 1;
             let solid = &mut data.solids[next];
             next += 1;
             if !crate::drive::drawn(solid) {
@@ -415,14 +551,14 @@ impl TileStream {
             let mut splices: Vec<(usize, Vec<Instance>)> = Vec::new();
             for (t, tile) in self.resident.iter_mut() {
                 let mut insts = Vec::new();
-                let mut i = 0;
-                while i < tile.pending.len() {
-                    if tile.pending[i].key == key {
-                        let p = tile.pending.remove(i);
-                        insts.push(p.to_instance(mesh));
-                    } else {
-                        i += 1;
-                    }
+                while let Some(pos) = tile.pending.iter().position(|p| p.key == key) {
+                    let p = tile.pending.remove(pos);
+                    insts.push(p.to_instance(mesh));
+                    // The instance waited on every LOD key: whichever lands first
+                    // places it, and its siblings (the same transform) go with it,
+                    // or a later LOD would place it a second time.
+                    let transform = p.transform;
+                    tile.pending.retain(|q| q.transform != transform);
                 }
                 if !insts.is_empty() {
                     splices.push((*t, insts));
@@ -475,6 +611,13 @@ impl TileStream {
     pub fn ref_count(&self) -> usize {
         self.refs.values().sum()
     }
+    /// The texture backlog for the Frame log: wanted-but-never-uploaded (pending),
+    /// covered by a grey stand-in (grey), and known-absent (dead). A pending set that
+    /// stops shrinking while the car stands still means hashes nothing will ever
+    /// resolve — their meshes stay hidden, and that is the map's permanent holes.
+    pub fn backlog(&self) -> (usize, usize, usize) {
+        (self.pending.len(), self.grey.len(), self.dead.len())
+    }
 
     /// Loads up to `batch` not-yet-resident tiles of the player's zone set, nearest
     /// first. Returns what each new tile contributes; record where the scene put the
@@ -501,31 +644,93 @@ impl TileStream {
         batch: usize,
         deadline: Option<std::time::Instant>,
     ) -> Vec<TileLoad> {
-        let mut near: Vec<usize> =
-            self.zone_sections(x, y).into_iter().filter(|&t| !self.resident.contains_key(&t)).collect();
-        // Under VRAM pressure the resident radius shrinks: tiles beyond it were just
-        // unloaded, and reloading them here would churn the pool to zero (the driver
-        // thrashes, and the low-water destruction kills textures meshes still sample).
-        let vram_free = unsafe { crate::sys::vglMemFree(0) };
+        // Under a low watermark loads stand down and only unloads run: loading a tile
+        // re-buys the bun textures an unload just freed (roads are shared by every
+        // zone), and the pair chases its tail at the watermark forever — the 15 fps
+        // drive. Below `VRAM_PRESSURE` the resident set sheds refs-free textures
+        // until it recovers, then streaming resumes.
+        let now_us = || unsafe { crate::sys::sceKernelGetSystemTimeWide() };
+        let m0 = now_us();
+        let vram_free = crate::sys::mem_free(0);
+        let m1 = now_us();
+        let zone = self.zone_sections(x, y);
+        let mut near: Vec<usize> = zone
+            .iter()
+            .copied()
+            .filter(|&t| !self.resident.contains_key(&t) && !self.load_failed.contains(&t))
+            .collect();
+        let m2 = now_us();
+        // Under VRAM pressure only a short drive loads: the tile under the wheels must
+        // always land (physics walks off an unloaded tile), the far ones wait for
+        // `unload_stale` to shed refs-free textures and recover the pool. Loading far
+        // tiles into a low pool re-buys what an unload just freed (roads are shared by
+        // every zone), and the pair chases its tail at the watermark forever.
         if vram_free < VRAM_PRESSURE {
-            let load_sq = LOAD_RADIUS * LOAD_RADIUS;
-            near.retain(|&t| self.distance_sq(t, x, y) <= load_sq);
+            let shed_sq = SHED_LOAD * SHED_LOAD;
+            near.retain(|&t| self.distance_sq(t, x, y) <= shed_sq);
         }
         near.sort_by(|&a, &b| {
             let da = self.distance_sq(a, x, y);
             let db = self.distance_sq(b, x, y);
             da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
         });
+        let m3 = now_us();
+        // Hand the nearest missing tiles to the background loader: the card read and
+        // parse run off this thread (on hardware a single tile read stalled the frame
+        // for 50-900 ms while driving fast) while the frame keeps drawing. A small
+        // window keeps the worker on the tiles the car is about to reach.
+        const MAX_IN_FLIGHT: usize = 4;
+        if let Some(loader) = self.loader.take() {
+            for &t in &near {
+                if self.in_flight.len() >= MAX_IN_FLIGHT {
+                    break;
+                }
+                if self.in_flight.insert(t) {
+                    loader.request(t);
+                }
+            }
+            while let Some(event) = loader.poll() {
+                match event {
+                    StreamerEvent::Loaded(data) => {
+                        let t = data.index;
+                        self.in_flight.remove(&t);
+                        self.ready.push_back(data);
+                    }
+                    StreamerEvent::Failed { index, error } => {
+                        self.in_flight.remove(&index);
+                        self.fail_tile(index, &error);
+                    }
+                    StreamerEvent::Collision { .. } => {}
+                }
+            }
+            self.loader = Some(loader);
+        }
         let mut loads = Vec::new();
-        for t in near.into_iter().take(batch) {
-            if let Some(mut load) = self.load_tile(backend, t) {
+        while loads.len() < batch {
+            let Some(data) = self.ready.front() else {
+                break;
+            };
+            let t = data.index;
+            if self.resident.contains_key(&t) || self.load_failed.contains(&t) || !zone.contains(&t) {
+                self.ready.pop_front();
+                continue;
+            }
+            // Upload at least one finished tile per frame; more only while the
+            // streaming deadline has room.
+            if !loads.is_empty() && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
+            }
+            let data = *self.ready.pop_front().expect("front checked");
+            if let Some(mut load) = self.finish_tile(backend, t, data) {
                 load.tile = t;
                 loads.push(load);
             }
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                break;
-            }
         }
+        let m4 = now_us();
+        self.prof[0] += m1 - m0;
+        self.prof[1] += m2 - m1;
+        self.prof[2] += m3 - m2;
+        self.prof[3] += m4 - m3;
         loads
     }
 
@@ -533,17 +738,45 @@ impl TileStream {
     /// its loading section's union of visible lists, mapped to streaming indices (a
     /// listed number with no index entry skips). With no zone under the point the
     /// resident set stands — nothing to load and nothing to unload.
-    fn zone_sections(&self, x: f32, y: f32) -> Vec<usize> {
-        let Some(zone) = self.index.visible.drivable_at([x, y]) else {
+    fn zone_sections(&mut self, x: f32, y: f32) -> Vec<usize> {
+        let section = match self.zone_query {
+            Some((px, py, section)) if (px - x) * (px - x) + (py - y) * (py - y) <= 0.04 => section,
+            _ => {
+                let section = self.index.visible.drivable_at([x, y]).map(|z| z.section);
+                self.zone_query = Some((x, y, section));
+                section
+            }
+        };
+        let Some(section) = section else {
             return self.resident.keys().copied().collect();
         };
-        self.index
+        if let Some((cached_zone, sections)) = &self.zone_cache {
+            if *cached_zone == section {
+                return sections.clone();
+            }
+        }
+        let mut sections: Vec<usize> = self
+            .index
             .visible
-            .sections_to_load(zone.section)
+            .sections_to_load(section)
             .iter()
             .filter_map(|&number| self.index.by_number(number))
             .filter(|&t| self.index.sections[t].is_spatial())
-            .collect()
+            .collect();
+        // The two ocean panoramas (`R89` `TRN_OCEAN_A`, `R88` `TRN_OCEAN_B`) are tiny
+        // (21 KB + 9 KB) but the car's zone does not always list both: at the pier `D16`
+        // lists only A, whose mesh has a hole over the harbor basin that B fills, so the
+        // sea was clear colour there. The original draws B from camera zones that look
+        // at it; we draw every resident tile, so keep both oceans loaded always.
+        for ocean in [1888i16, 1889] {
+            if let Some(t) = self.index.by_number(ocean) {
+                if self.index.sections[t].is_spatial() && !sections.contains(&t) {
+                    sections.push(t);
+                }
+            }
+        }
+        self.zone_cache = Some((section, sections.clone()));
+        sections
     }
 
     /// Records where the scene stored tile `t`'s block (its instance range in the world
@@ -584,13 +817,15 @@ impl TileStream {
         /// meshes and textures in the GL pool, and the pool has no headroom for an
         /// unbounded drive.
         const MAX_RESIDENT: usize = 90;
+        let now_us = || unsafe { crate::sys::sceKernelGetSystemTimeWide() };
+        let a0 = now_us();
         let wanted_list = self.zone_sections(x, y);
+        let a1 = now_us();
         let wanted: std::collections::HashSet<usize> = wanted_list.iter().copied().collect();
         let max_wanted = wanted_list.iter().map(|&t| self.distance_sq(t, x, y)).fold(0.0f32, f32::max).sqrt();
-        let vram_free = unsafe { crate::sys::vglMemFree(0) };
+        let vram_free = crate::sys::mem_free(0);
         let pressure = pressure || self.resident.len() > MAX_RESIDENT || vram_free < VRAM_PRESSURE;
-        let keep_sq =
-            if pressure { UNLOAD_RADIUS * UNLOAD_RADIUS } else { (max_wanted + 250.0) * (max_wanted + 250.0) };
+        let keep_sq = if pressure { SHED_UNLOAD * SHED_UNLOAD } else { (max_wanted + 250.0) * (max_wanted + 250.0) };
         let mut stale: Vec<usize> = self
             .resident
             .keys()
@@ -602,7 +837,12 @@ impl TileStream {
             let db = self.distance_sq(b, x, y);
             db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let t = *stale.first()?;
+        let a2 = now_us();
+        self.prof[4] += a1 - a0;
+        self.prof[5] += a2 - a1;
+        let Some(&t) = stale.first() else {
+            return None;
+        };
         let tile = self.resident.remove(&t)?;
         for handle in &tile.meshes {
             backend.destroy_mesh(*handle);
@@ -611,7 +851,7 @@ impl TileStream {
         // baked into the meshes redirect to them). Once the VRAM pool runs low, one
         // nothing references goes too: the index re-reads it in a frame when a tile
         // wants it back, against a missing object while the pool is empty.
-        let vram_low = vram_free < VRAM_LOW;
+        let vram_low = vram_free < VRAM_PRESSURE;
         for hash in &tile.used {
             let Some(count) = self.refs.get_mut(hash) else {
                 continue;
@@ -635,6 +875,7 @@ impl TileStream {
                 backend.destroy_texture(handle);
             }
         }
+        self.prof[6] += now_us() - a2;
         Some(TileUnload {
             sections: tile.collision_sections,
             scene_base: tile.scene_base,
@@ -652,15 +893,24 @@ impl TileStream {
         d * d
     }
 
-    /// Loads one tile: its textures, solids, scenery, collision packs and props.
-    fn load_tile(&mut self, backend: &mut dyn RenderBackend, t: usize) -> Option<TileLoad> {
+    /// Records a failed tile load: three failures leave the tile out for good (a
+    /// section the card cannot deliver must not be requested every frame).
+    fn fail_tile(&mut self, t: usize, error: &str) {
+        let tries = self.load_retries.entry(t).or_insert(0);
+        *tries += 1;
+        if *tries >= 3 && self.load_failed.insert(t) {
+            crate::log!(
+                "[NFSMW-VITA] tile {t} ({}) failed to load 3 times, left out: {error}",
+                self.index.sections[t].name
+            );
+        }
+    }
+
+    /// Uploads a tile the background loader read and parsed: its textures, solids,
+    /// scenery, collision packs and props.
+    fn finish_tile(&mut self, backend: &mut dyn RenderBackend, t: usize, mut data: SectionData) -> Option<TileLoad> {
         if !self.index.sections[t].is_spatial() {
             return None;
-        }
-        let mut file = std::fs::File::open(self.dir.root().join(&self.index.stream_file)).ok()?;
-        let mut data = load_section(&mut file, t, &self.index.sections[t]).ok()?;
-        for solid in &mut data.solids {
-            blackbox_scene::repair_world_uvs(solid, 16.0);
         }
         // Which hashes the tile's solids name; its own textures upload first.
         let mut wanted = HashMap::new();

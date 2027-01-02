@@ -317,11 +317,18 @@ impl DriveState {
 }
 
 /// Chase camera: behind the car, looking at it.
-pub fn chase_view(car: &Vehicle, distance: f32, height: f32) -> (Vec3, Vec3) {
+/// The chase camera: behind the car at `distance`, `height` above it, with the right
+/// stick's free-look orbit (`yaw`, `pitch`) around the car applied on top — the orbit
+/// target stays the car, so looking around keeps it in frame.
+pub fn chase_view(car: &Vehicle, distance: f32, height: f32, yaw: f32, pitch: f32) -> (Vec3, Vec3) {
     let p = car.position();
     let rot = car.orientation();
     let to_world = |v: Vec3| Vec3::new(v.z, -v.x, v.y);
     let forward = to_world(rot * Vec3::Z);
-    let eye = to_world(p) - forward * distance + Vec3::Z * height;
-    (eye, to_world(p) + Vec3::Z)
+    let at = to_world(p) + Vec3::Z;
+    let heading = f32::atan2(forward.y, forward.x) + yaw;
+    let radius = distance * pitch.cos();
+    let eye =
+        Vec3::new(at.x - heading.cos() * radius, at.y - heading.sin() * radius, at.z + height + distance * pitch.sin());
+    (eye, at)
 }

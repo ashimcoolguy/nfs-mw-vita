@@ -24,19 +24,6 @@ const SOURCES: [&str; 5] = [
 /// Where the bundles' index caches live, beside the log.
 const CACHE_DIR: &str = "ux0:data/nfsmw";
 
-/// Time one frame gives to streaming: reading textures by hash, uploading them. The
-/// spawn's ~1000 textures go through hundreds of frames this way instead of one 40 s
-/// frame.
-const UPLOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
-
-/// The budget while a large burst waits (the spawn's grey map): the car stands still
-/// then, and colouring at the normal pace reads as broken. Doubled here, back to
-/// normal once the burst is served.
-const BURST_BUDGET: std::time::Duration = std::time::Duration::from_millis(24);
-
-/// Pending hashes above which the burst budget applies.
-const BURST: usize = 64;
-
 /// Time one frame gives to the index walks, before the uploads take the rest.
 const WALK_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
 
@@ -86,14 +73,15 @@ impl TileStream {
         }
     }
 
-    /// Gives the frame's budget to streaming: first one index walk (the small global
-    /// bundles finish before the stream bun's long one), then the pending textures —
-    /// each read by hash with one seek and uploaded, its grey stand-in redirected to
-    /// it (the meshes keep their baked handles, the backend draws through
+    /// Gives the frame's streaming deadline to texture uploads: pending textures are
+    /// read by hash and uploaded, their grey stand-in redirected to it (the meshes
+    /// keep their baked handles, the backend draws through
     /// [`RenderBackend::redirect_texture`]). Hashes whose packs are indexed already
     /// upload while the walks continue, so the world colours in during them; a hash
-    /// no complete index holds is retired for good. Called once per frame.
-    pub fn poll_bun(&mut self, backend: &mut dyn RenderBackend) {
+    /// no complete index holds is retired for good. `deadline` is the frame's single
+    /// streaming budget, shared with the library and tile loads — the per-stage
+    /// budgets used to stack into 70 ms frames. Called once per frame.
+    pub fn poll_bun(&mut self, backend: &mut dyn RenderBackend, deadline: std::time::Instant) {
         if self.sources.len() < SOURCES.len() && !self.pending.is_empty() {
             self.open_sources();
         }
@@ -108,9 +96,11 @@ impl TileStream {
             let _ = source.advance_index(now + WALK_BUDGET);
             break;
         }
-        let deadline = now + if self.pending.len() > BURST { BURST_BUDGET } else { UPLOAD_BUDGET };
         let mut uploaded = 0usize;
-        while std::time::Instant::now() < deadline && self.upload_next(backend, &mut uploaded) {}
+        // At least one upload per frame even when the tile loads overran the budget:
+        // otherwise a heavy frame leaves pending textures grey (hidden stand-ins = the
+        // dark hole on the pier) for as long as the overrun lasts.
+        while (uploaded == 0 || std::time::Instant::now() < deadline) && self.upload_next(backend, &mut uploaded) {}
         // Hashes every finished index lacks: nothing will ever bring them.
         if self.sources.len() < SOURCES.len() || self.sources.iter().any(|s| !s.index_ready()) {
             return;
@@ -125,6 +115,9 @@ impl TileStream {
             self.dead.insert(hash);
         }
         crate::log!("[NFSMW-VITA] bun: {} hashes not in any bundle, retired", missed.len());
+        for &hash in &missed {
+            crate::log!("[NFSMW-VITA]   retired {hash:08X}");
+        }
     }
 
     /// Opens the bundles' sources: cached indexes restore at once, walks start here.
@@ -174,7 +167,9 @@ impl TileStream {
         self.pending.remove(&hash);
         // The tile that owned the grey stand-in may have unloaded it meanwhile; a
         // texture nothing references is not worth uploading.
-        let Some((old, _)) = self.materials.get(&hash).copied() else { return true };
+        let Some((old, _)) = self.materials.get(&hash).copied() else {
+            return true;
+        };
         let Some(handle) = crate::texfix::upload(backend, &tex) else {
             // Out of VRAM for now: the next frame tries again, until the retry cap
             // gives up on it.
@@ -184,7 +179,14 @@ impl TileStream {
                 let dec0 = blackbox_tpk::decode_mip_rgba8(&tex, 0).map_or(0, |d| d.len());
                 crate::log!(
                     "[NFSMW-VITA] bun: {hash:08X} {} {}x{} {:?} alpha={:?} mips={} data={} dec0={} first upload failed",
-                    tex.name, tex.width, tex.height, tex.format, tex.alpha_usage, tex.mip_levels, tex.data.len(), dec0
+                    tex.name,
+                    tex.width,
+                    tex.height,
+                    tex.format,
+                    tex.alpha_usage,
+                    tex.mip_levels,
+                    tex.data.len(),
+                    dec0
                 );
             }
             if *tries >= MAX_RETRIES {

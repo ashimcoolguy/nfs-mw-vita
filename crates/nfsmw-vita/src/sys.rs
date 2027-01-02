@@ -164,6 +164,49 @@ pub struct Mallinfo {
     pub keepcost: i32,
 }
 
+/// Cached `vglMemFree(kind)`: the call walks the allocator's mspace stats and costs
+/// ~20-25 ms on hardware, while streaming reads it several times per frame (and the
+/// logs too). Values refresh every 500 ms; the pressure policy only needs the
+/// approximate headroom, not a per-call census.
+pub fn mem_free(kind: u32) -> usize {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    // Packed (stamp_ms << 32) | bytes, one slot per kind.
+    static CACHE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let slot = (kind as usize).min(1);
+    let now_ms = (unsafe { sceKernelGetSystemTimeWide() } / 1000) as u32;
+    let packed = CACHE[slot].load(Ordering::Relaxed);
+    let stamp = (packed >> 32) as u32;
+    if packed != 0 && now_ms.wrapping_sub(stamp) < 500 {
+        return (packed & 0xFFFF_FFFF) as usize;
+    }
+    let bytes = unsafe { vglMemFree(kind) };
+    CACHE[slot].store(((now_ms as u64) << 32) | (bytes as u32 as u64), Ordering::Relaxed);
+    bytes
+}
+
+/// Cached `mallinfo()`: newlib's mallinfo walks the heap metadata, and the frame
+/// loop only reads the used/free heap watermark, not a per-frame census.
+pub fn heap_info() -> Mallinfo {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static STAMP: AtomicU32 = AtomicU32::new(0);
+    static UORD: AtomicU32 = AtomicU32::new(0);
+    static FORD: AtomicU32 = AtomicU32::new(0);
+    let now_ms = (unsafe { sceKernelGetSystemTimeWide() } / 1000) as u32;
+    let stamp = STAMP.load(Ordering::Relaxed);
+    if stamp != 0 && now_ms.wrapping_sub(stamp) < 500 {
+        return Mallinfo {
+            uordblks: UORD.load(Ordering::Relaxed) as i32,
+            fordblks: FORD.load(Ordering::Relaxed) as i32,
+            ..Default::default()
+        };
+    }
+    let info = unsafe { mallinfo() };
+    STAMP.store(now_ms, Ordering::Relaxed);
+    UORD.store(info.uordblks as u32, Ordering::Relaxed);
+    FORD.store(info.fordblks as u32, Ordering::Relaxed);
+    info
+}
+
 unsafe extern "C" {
     pub fn vglInit(mem_size: u32) -> i32;
     pub fn vglInitExtended(display_num: u32, width: u32, height: u32, ram_threshold: u32, msaa: u32) -> i32;
