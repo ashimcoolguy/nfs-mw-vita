@@ -144,6 +144,9 @@ pub struct DriveState {
     rigs: Option<[Corner; 4]>,
     /// The car's floor lift, applied to posed wheel transforms.
     lift: Mat4,
+    /// The body centre's offset from the car model's origin (physics axes), so the
+    /// model sits on the road under the centre of mass instead of floating above it.
+    pivot: Vec3,
     /// Drawn roll angle of each corner (radians, within one turn).
     spin: [f32; 4],
 }
@@ -153,6 +156,7 @@ impl DriveState {
         model: &LoadedModel,
         spec: blackbox_vehicle::VehicleSpec,
         walls: nfsmw_data::car::physics::WallSpec,
+        pivot: Vec3,
         spawn: [f32; 3],
         yaw: f32,
         ground: &SimGround,
@@ -182,6 +186,7 @@ impl DriveState {
             parts,
             rigs: model.corner_rigs,
             lift: model.lift,
+            pivot,
             spin: [0.0; 4],
         }
     }
@@ -314,6 +319,9 @@ impl DriveState {
     pub fn transform(&self) -> Mat4 {
         let p = self.car.position();
         let rot = self.car.orientation();
+        // The physics body sits at the collision box's centre; the model's origin is the
+        // point on the road below it (scenes/world/drive/sim/mod.rs's model_origin).
+        let origin = p - rot * self.pivot;
         // bConvertToBond: render (x, y, z) -> physics (-y, z, x); the inverse maps a physics
         // vector (px, py, pz) to render (pz, -px, py).
         let to_world = |v: Vec3| Vec3::new(v.z, -v.x, v.y);
@@ -321,7 +329,7 @@ impl DriveState {
         let world_right = to_world(rot * Vec3::X);
         let world_up = to_world(rot * Vec3::Y);
         let basis = Mat3::from_cols(world_forward, -world_right, world_up);
-        Mat4::from_translation(to_world(p) - Vec3::Z * 0.09) * Mat4::from_mat3(basis)
+        Mat4::from_translation(to_world(origin) - Vec3::Z * 0.09) * Mat4::from_mat3(basis)
     }
 }
 

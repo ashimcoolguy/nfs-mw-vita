@@ -219,7 +219,8 @@ fn main() {
                     let state = match phys {
                         Some(phys) => {
                             crate::log!("[NFSMW-VITA] physics: {} kg, spawn {:?}", phys.spec.mass, spawn);
-                            DriveState::new(&model, phys.spec, phys.walls, spawn, 0.0, &sim_ground, ground_z)
+                            let pivot = phys.bounds.pivot;
+                            DriveState::new(&model, phys.spec, phys.walls, pivot, spawn, 0.0, &sim_ground, ground_z)
                         }
                         None => {
                             crate::log!("[NFSMW-VITA] physics unavailable, example car");
@@ -229,7 +230,8 @@ fn main() {
                                 elasticity: Vec3::ZERO,
                                 moment_scale: Vec3::ONE,
                             };
-                            DriveState::new(&model, example, example_walls, spawn, 0.0, &sim_ground, ground_z)
+                            let pivot = Vec3::new(0.0, example.dimension.y, 0.0);
+                            DriveState::new(&model, example, example_walls, pivot, spawn, 0.0, &sim_ground, ground_z)
                         }
                     };
                     let _ = &state;
