@@ -191,8 +191,14 @@ fn upload_section(
         // the dome is 19 km across, the distance fog would paint it the clear colour.
         let sky = solid.name.starts_with("SKY");
         let shading = if sky { Shading::Sky } else { Shading::Lit };
-        let backdrop =
-            solid.name.starts_with("PAN_") || solid.name.starts_with("PANORAMA") || solid.name.starts_with("SKY");
+        let backdrop = solid.name.starts_with("PAN_")
+            || solid.name.starts_with("PANORAMA")
+            || solid.name.starts_with("SKY")
+            // The ocean plane is backdrop: drawn in the panorama pass so it depth-tests
+            // against the city panoramas. In the world pass the depth clear put it in
+            // front of them, and its fogged far half painted a flat blue band over the
+            // harbor skyline (cranes read as standing in water).
+            || solid.name.starts_with("TRN_OCEAN_");
         let upload = if placed_by_scenery {
             blackbox_scene::upload_solid(backend, solid, &lookup, shading)
         } else {

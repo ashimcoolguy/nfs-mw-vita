@@ -505,8 +505,14 @@ impl TileStream {
             // would paint it the clear colour (the black sky). Panoramas are the
             // background layer: they never write depth (the tunnel blob).
             let sky = solid.name.starts_with("SKY");
-            let backdrop =
-                solid.name.starts_with("PAN_") || solid.name.starts_with("PANORAMA") || solid.name.starts_with("SKY");
+            let backdrop = solid.name.starts_with("PAN_")
+            || solid.name.starts_with("PANORAMA")
+            || solid.name.starts_with("SKY")
+            // The ocean plane is backdrop: drawn in the panorama pass so it depth-tests
+            // against the city panoramas. In the world pass the depth clear put it in
+            // front of them, and its fogged far half painted a flat blue band over the
+            // harbor skyline (cranes read as standing in water).
+            || solid.name.starts_with("TRN_OCEAN_");
             if let Some(mesh) =
                 blackbox_scene::upload_solid(backend, solid, &lookup, if sky { Shading::Sky } else { Shading::Lit })
             {
