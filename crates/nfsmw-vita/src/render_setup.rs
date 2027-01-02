@@ -9,7 +9,9 @@ use crate::sys;
 
 /// Where the world's linear fog starts and ends, in metres.
 pub const FOG_START: f32 = 350.0;
-pub const FOG_END: f32 = 1500.0;
+/// Fog end == draw cull distance: geometry past the fog is pure haze colour, so the
+/// 1500 m rim cost draws for pixels that changed nothing.
+pub const FOG_END: f32 = 1300.0;
 /// The range the sky domes draw under: fog stays enabled (see `backend.rs`), but
 /// no dome vertex is this far, so nothing is fogged.
 pub const SKY_FOG_START: f32 = 1.0e7;
@@ -86,7 +88,16 @@ pub fn culled(
     let dx = cx - eye.x;
     let dy = cy - eye.y;
     let dz = cz - eye.z;
-    if dx * dx + dy * dy + dz * dz > reach * reach {
+    let d2 = dx * dx + dy * dy + dz * dz;
+    if d2 > reach * reach {
+        return true;
+    }
+    // A prop whose bounding sphere projects under ~2 px is invisible, yet dense
+    // city zones carry thousands of small scenery meshes and every draw call costs
+    // ~8 µs (15-18 fps in those zones at 5000+ draws). Skip far tiny objects: the
+    // threshold is distance/radius = 300, about 1.7 px radius at 544p/55°.
+    const MIN_ANGULAR: f32 = 300.0;
+    if d2 > radius * radius * MIN_ANGULAR * MIN_ANGULAR {
         return true;
     }
     // A radius box around the transformed centre stands in for the rotated bounds:

@@ -70,7 +70,27 @@ struct VitaMesh {
     /// Background layer (the `PAN_*` panoramas): drawn without depth write, so world
     /// geometry in front always wins whatever the draw order.
     backdrop: bool,
+    /// Per-mesh draw flags precomputed once at creation instead of scanning `draws`
+    /// for every instance every frame.
+    has_sky: bool,
+    /// Whether any draw is unlit (Prelit/Sky), which draws the whole mesh without
+    /// the vertex colour array.
+    bright: bool,
 }
+
+/// GL ids a destroy queued for a later frame's real delete: see `VitaGlBackend::graveyard`.
+#[derive(Debug)]
+struct Grave {
+    texture: u32,
+    vbo: u32,
+    ibo: u32,
+    /// The render frame the delete was queued on.
+    frame: usize,
+}
+
+/// Frames that must pass before a queued delete fires: the display queue draws a few
+/// frames behind the CPU, and four vsynced swaps retire any queued sample.
+const GRAVE_DELAY: usize = 4;
 
 pub struct VitaGlBackend {
     info: BackendInfo,
@@ -79,6 +99,12 @@ pub struct VitaGlBackend {
     textures: Vec<Option<VitaTexture>>,
     meshes: Vec<Option<VitaMesh>>,
     redirects: HashMap<TextureHandle, TextureHandle>,
+    /// GL objects queued for deletion a few frames back: the display queue is a few
+    /// vsynced frames deep, and deleting a texture a queued frame still samples races
+    /// the host's async GL thread (Vita3K SIGSEGVs walking the freed object). A whole
+    /// `glFinish` per unload frame costs half the framerate, so the deletes wait here.
+    graveyard: Vec<Grave>,
+    frames: usize,
     /// Blend mode per texture handle, overriding the one baked into mesh draws. Meshes
     /// created while a texture was still the grey stand-in bake `Opaque`; the real
     /// texture's blend must take over once the redirect resolves.
@@ -134,6 +160,8 @@ impl VitaGlBackend {
             caps,
             settings,
             textures: Vec::new(),
+            graveyard: Vec::new(),
+            frames: 0,
             meshes: Vec::new(),
             redirects: HashMap::new(),
             blend_overrides: HashMap::new(),
@@ -194,9 +222,7 @@ impl RenderBackend for VitaGlBackend {
 
     fn destroy_texture(&mut self, handle: TextureHandle) {
         if let Some(tex) = self.textures.get_mut(handle.raw()).and_then(|t| t.take()) {
-            unsafe {
-                sys::glDeleteTextures(1, &tex.gl_id);
-            }
+            self.graveyard.push(Grave { texture: tex.gl_id, vbo: 0, ibo: 0, frame: self.frames });
         }
         self.redirects.remove(&handle);
         // The index returns to the pool: a later create_texture may hand it out again,
@@ -313,6 +339,9 @@ impl RenderBackend for VitaGlBackend {
         }
 
         let handle_idx = self.meshes.len();
+        let has_sky = desc.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Sky);
+        let bright =
+            desc.draws.iter().any(|d| matches!(d.shading, blackbox_gfx::Shading::Prelit | blackbox_gfx::Shading::Sky));
         self.meshes.push(Some(VitaMesh {
             label: desc.label.to_string(),
             vbo,
@@ -322,16 +351,15 @@ impl RenderBackend for VitaGlBackend {
             draws: desc.draws.clone(),
             indices_count: desc.indices.len(),
             backdrop: false,
+            has_sky,
+            bright,
         }));
         MeshHandle::from_raw(handle_idx)
     }
 
     fn destroy_mesh(&mut self, handle: MeshHandle) {
         if let Some(mesh) = self.meshes.get_mut(handle.raw()).and_then(|m| m.take()) {
-            unsafe {
-                sys::glDeleteBuffers(1, &mesh.vbo);
-                sys::glDeleteBuffers(1, &mesh.ibo);
-            }
+            self.graveyard.push(Grave { texture: 0, vbo: mesh.vbo, ibo: mesh.ibo, frame: self.frames });
         }
     }
 
@@ -357,6 +385,31 @@ impl RenderBackend for VitaGlBackend {
         DRAWN.store(0, Ordering::Relaxed);
         BACKDROPS.store(0, Ordering::Relaxed);
         BACKDROP_DRAWS.store(0, Ordering::Relaxed);
+        self.frames += 1;
+        // Deletes queued GRAVE_DELAY frames ago fire now: the display queue drew and
+        // swapped them meanwhile, so no queued frame samples the ids any more.
+        let now = self.frames;
+        let mut retired: Vec<Grave> = Vec::new();
+        self.graveyard.retain(|g| {
+            if now - g.frame >= GRAVE_DELAY {
+                retired.push(Grave { texture: g.texture, vbo: g.vbo, ibo: g.ibo, frame: g.frame });
+                return false;
+            }
+            true
+        });
+        for g in retired {
+            unsafe {
+                if g.texture != 0 {
+                    sys::glDeleteTextures(1, &g.texture);
+                }
+                if g.vbo != 0 {
+                    sys::glDeleteBuffers(1, &g.vbo);
+                }
+                if g.ibo != 0 {
+                    sys::glDeleteBuffers(1, &g.ibo);
+                }
+            }
+        }
         unsafe {
             sys::glClearColor(frame.clear_color[0], frame.clear_color[1], frame.clear_color[2], 1.0);
             sys::glClear(sys::GL_COLOR_BUFFER_BIT | sys::GL_DEPTH_BUFFER_BIT);
@@ -385,6 +438,10 @@ impl RenderBackend for VitaGlBackend {
             let frustum = Frustum::from_view_proj(&(proj * frame.view));
 
             crate::render_setup::set_up_lighting(frame);
+            // Lighting is off for every draw the port makes (the world's shading is
+            // baked into the vertex colours): disable it once here instead of per
+            // draw, where thousands of calls a frame cost real driver time.
+            sys::glDisable(sys::GL_LIGHTING);
 
             sys::glEnable(sys::GL_TEXTURE_2D);
 
@@ -393,11 +450,12 @@ impl RenderBackend for VitaGlBackend {
             // The frame's camera position, already in world (render) space. Instances
             // past the draw distance skip their draw calls; at ten thousand of them the
             // per-call overhead is the frame. The zone set carries the far sections'
-            // vista (the original streams it), so the distance must reach the
-            // projection's far plane, not a few hundred metres: a short cull is the
-            // black band between the streamed near ground and the far impostors.
+            // vista (the original streams it), so the distance must reach past the
+            // streamed tiles' rim — but not much past the fog: geometry beyond
+            // FOG_END (1500 m) renders as pure fog colour, so culling it changes
+            // nothing visually and skips the draws entirely.
             let eye = frame.camera_position;
-            const CULL: f32 = 2000.0;
+            const CULL: f32 = 1350.0;
 
             // Two passes. Backdrops (sky domes, PAN_* panoramas) draw first under a
             // 25 km projection: the domes are 19 km across, and the ordinary 2 km far
@@ -405,15 +463,39 @@ impl RenderBackend for VitaGlBackend {
             // world pass draws straight over them.
             let proj_far = glam::camera::rh::proj::opengl::perspective(fov_y, aspect, near, 25000.0);
             let frustum_far = Frustum::from_view_proj(&(proj_far * frame.view));
+            // The draw loop's GL state cache: each redundant call costs ~1 us on the
+            // FFP host, and thousands of draws a frame made them tens of milliseconds.
+            // Textures never unbind elsewhere inside render, so the ids persist across
+            // passes; the fog range flips only between sky and world draws.
+            let mut bound_tex: u32 = u32::MAX;
+            let mut fog_sky: Option<bool> = None;
+            let mut bound_vbo: u32 = u32::MAX;
+            let mut bound_ibo: u32 = u32::MAX;
+            let mut alpha_material = false;
+            let mut last_blend: Option<blackbox_gfx::BlendMode> = None;
+            let mut last_two_sided: Option<bool> = None;
+            // Client arrays stay enabled for the whole frame instead of toggling per
+            // instance; the pointer calls only re-run when the bound VBO changes.
+            let mut pointers_vbo: u32 = u32::MAX;
+            let mut color_array = false;
+            let mut drawn_local = 0usize;
+            let mut backdrops_local = 0usize;
+            let mut backdrop_draws_local = 0usize;
+            sys::glEnableClientState(sys::GL_VERTEX_ARRAY);
+            sys::glEnableClientState(sys::GL_TEXTURE_COORD_ARRAY);
+            sys::glColor4f(1.0, 1.0, 1.0, 1.0);
             for pass in 0..2 {
                 if pass == 0 {
                     sys::glMatrixMode(sys::GL_PROJECTION);
                     sys::glLoadMatrixf(proj_far.to_cols_array().as_ptr());
                     // The pass's panoramas (PAN_*) are authored to dissolve into the
                     // haze: they keep the fog here. The sky dome's draws disable it
-                    // themselves (Shading::Sky below).
+                    // themselves (Shading::Sky below). The pass writes depth: without
+                    // it a wide backdrop drawn later paints straight over the building
+                    // backdrops drawn earlier (the white smear over the ticket office),
+                    // and the world pass still covers them — its geometry is closer.
                     sys::glEnable(sys::GL_FOG);
-                    sys::glDepthMask(0);
+                    sys::glDepthMask(1);
                 } else {
                     sys::glMatrixMode(sys::GL_PROJECTION);
                     sys::glLoadMatrixf(proj.to_cols_array().as_ptr());
@@ -428,41 +510,69 @@ impl RenderBackend for VitaGlBackend {
                         continue;
                     }
                     if pass == 0 {
-                        BACKDROPS.fetch_add(1, Ordering::Relaxed);
+                        backdrops_local += 1;
                     }
                     let frustum = if pass == 0 { &frustum_far } else { &frustum };
                     if crate::render_setup::culled(&instance.transform, mesh.center, mesh.radius, frustum, eye, CULL) {
                         continue;
                     }
                     let modelview = frame.view * instance.transform;
+                    // A scenery panorama near the player reads as a wall of stretched
+                    // texture over the road: the near mountains and terrain strips
+                    // (PAN_*TERRAIN, PAN_*MOUNTAINS, the tree walls) hang low-poly and
+                    // crisp inside the fog-free zone (fog starts at 350), where the
+                    // streamed tiles already draw the same view in full detail. The
+                    // building backdrops are content at any distance — the port's
+                    // streamed geometry does not cover them — so only the scenery
+                    // strips drop when close; far ones keep the horizon.
+                    if pass == 0 && mesh.label.starts_with("PAN_") {
+                        let scenery_strip = mesh.label.contains("TERRAIN")
+                            || mesh.label.contains("MOUNTAINS")
+                            || mesh.label.contains("TREES");
+                        let c =
+                            instance.transform * glam::Vec4::new(mesh.center[0], mesh.center[1], mesh.center[2], 1.0);
+                        let dist = ((c[0] - eye[0]).powi(2) + (c[1] - eye[1]).powi(2) + (c[2] - eye[2]).powi(2)).sqrt();
+                        if scenery_strip && dist < 800.0 {
+                            continue;
+                        }
+                    }
                     sys::glMatrixMode(sys::GL_MODELVIEW);
                     sys::glLoadMatrixf(modelview.to_cols_array().as_ptr());
 
-                    sys::glBindBuffer(sys::GL_ARRAY_BUFFER, mesh.vbo);
-                    sys::glBindBuffer(sys::GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
-
-                    sys::glEnableClientState(sys::GL_VERTEX_ARRAY);
-                    sys::glVertexPointer(3, sys::GL_FLOAT, stride, std::ptr::null());
+                    if bound_vbo != mesh.vbo {
+                        sys::glBindBuffer(sys::GL_ARRAY_BUFFER, mesh.vbo);
+                        bound_vbo = mesh.vbo;
+                    }
+                    if bound_ibo != mesh.ibo {
+                        sys::glBindBuffer(sys::GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
+                        bound_ibo = mesh.ibo;
+                    }
 
                     // The world's baked texture shading draws full-bright (emission 1) without the
                     // vertices' occlusion bytes; the car keeps its baked shading, except lit lamps,
                     // whose Prelit draws are unlit too.
-                    sys::glColor4f(1.0, 1.0, 1.0, 1.0);
-                    let full_bright = instance.emission >= 1.0
-                        || mesh
-                            .draws
-                            .iter()
-                            .any(|d| matches!(d.shading, blackbox_gfx::Shading::Prelit | blackbox_gfx::Shading::Sky));
-                    if full_bright {
-                        sys::glDisableClientState(sys::GL_COLOR_ARRAY);
-                    } else {
-                        sys::glEnableClientState(sys::GL_COLOR_ARRAY);
-                        sys::glColorPointer(4, sys::GL_UNSIGNED_BYTE, stride, 24 as *const _);
+                    let full_bright = instance.emission >= 1.0 || mesh.bright;
+                    if bound_vbo != pointers_vbo {
+                        sys::glVertexPointer(3, sys::GL_FLOAT, stride, std::ptr::null());
+                        sys::glTexCoordPointer(2, sys::GL_FLOAT, stride, 28 as *const _);
+                        if !full_bright {
+                            sys::glColorPointer(4, sys::GL_UNSIGNED_BYTE, stride, 24 as *const _);
+                        }
+                        pointers_vbo = bound_vbo;
+                    }
+                    if full_bright == color_array {
+                        if full_bright {
+                            sys::glDisableClientState(sys::GL_COLOR_ARRAY);
+                        } else {
+                            sys::glEnableClientState(sys::GL_COLOR_ARRAY);
+                            sys::glColorPointer(4, sys::GL_UNSIGNED_BYTE, stride, 24 as *const _);
+                        }
+                        color_array = !full_bright;
                     }
 
-                    sys::glEnableClientState(sys::GL_TEXTURE_COORD_ARRAY);
-                    sys::glTexCoordPointer(2, sys::GL_FLOAT, stride, 28 as *const _);
-
+                    // The sky-fog branch is per mesh, not per draw: the any() scan in
+                    // the loop made a 12-draw mesh pay 144 iterator steps a frame.
+                    let has_sky = mesh.has_sky;
                     for draw in &mesh.draws {
                         // Texture lookup with redirection; a hidden stand-in draw (the
                         // streaming grey block) is skipped entirely.
@@ -482,26 +592,32 @@ impl RenderBackend for VitaGlBackend {
                         // SKY_*_CLOUDS_A alpha 0..181), so forcing Opaque painted the whole
                         // dome white. The gradient's alpha is a uniform 255, so blending it
                         // changes nothing.
-                        let sky_draw = draw.shading == blackbox_gfx::Shading::Sky;
                         let blend = actual_handle
                             .and_then(|h| self.blend_overrides.get(&(h.raw() as u32)).copied())
                             .unwrap_or(draw.blend);
 
-                        sys::glEnable(sys::GL_TEXTURE_2D);
-                        sys::glBindTexture(sys::GL_TEXTURE_2D, tex_id);
+                        if tex_id != bound_tex {
+                            sys::glBindTexture(sys::GL_TEXTURE_2D, tex_id);
+                            bound_tex = tex_id;
+                        }
 
                         // The sky domes (Shading::Sky) sit past any fog end — they draw
                         // unlit AND unfogged, or the fog paints them the clear colour.
-                        if mesh.draws.iter().any(|d| d.shading == blackbox_gfx::Shading::Sky) {
+                        // The fog range flips only when it actually changes: a repeat
+                        // call re-runs the driver's fixed-function recompile.
+                        if has_sky {
                             // The sky domes (Shading::Sky) sit past any fog end and must draw
                             // unfogged — but not by disabling GL_FOG: vitaGL's fixed-function
                             // program for "fog off + mipmapped texture" samples black, and the
                             // dome's textures are mipmapped (the sky went black with the mip
                             // gate). Fog stays on, its range pushed past the dome; the dome
                             // draws unfogged through the working variant. Restored after the draw.
-                            sys::glEnable(sys::GL_FOG);
-                            sys::glFogf(sys::GL_FOG_START, crate::render_setup::SKY_FOG_START);
-                            sys::glFogf(sys::GL_FOG_END, crate::render_setup::SKY_FOG_END);
+                            if fog_sky != Some(true) {
+                                sys::glEnable(sys::GL_FOG);
+                                sys::glFogf(sys::GL_FOG_START, crate::render_setup::SKY_FOG_START);
+                                sys::glFogf(sys::GL_FOG_END, crate::render_setup::SKY_FOG_END);
+                                fog_sky = Some(true);
+                            }
                             // Per-texture probe: what does each Sky draw bind? Black
                             // domes mean one sky solid's texture samples black (the
                             // specular map is dark grey: as a diffuse it paints the dome
@@ -533,20 +649,29 @@ impl RenderBackend for VitaGlBackend {
                                     sys::glGetError(),
                                 );
                             }
-                        } else {
+                        } else if fog_sky != Some(false) {
+                            // Restore the world fog range after a sky draw: the enable
+                            // alone left the sky's pushed range on every world draw
+                            // that followed it in the pass.
                             sys::glEnable(sys::GL_FOG);
+                            sys::glFogf(sys::GL_FOG_START, crate::render_setup::FOG_START);
+                            sys::glFogf(sys::GL_FOG_END, crate::render_setup::FOG_END);
+                            fog_sky = Some(false);
                         }
 
                         if matches!(blend, blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay)
                         {
-                            let mat_diff = [0.60f32, 0.65f32, 0.70f32, 0.50f32];
-                            let mat_amb = [0.40f32, 0.45f32, 0.50f32, 0.50f32];
-                            let mat_spec = [0.90f32, 0.90f32, 0.90f32, 1.0f32];
-                            sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_DIFFUSE, mat_diff.as_ptr());
-                            sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_AMBIENT, mat_amb.as_ptr());
-                            sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_SPECULAR, mat_spec.as_ptr());
-                            sys::glMaterialf(sys::GL_FRONT_AND_BACK, sys::GL_SHININESS, 64.0);
-                        } else {
+                            if !alpha_material {
+                                let mat_diff = [0.60f32, 0.65f32, 0.70f32, 0.50f32];
+                                let mat_amb = [0.40f32, 0.45f32, 0.50f32, 0.50f32];
+                                let mat_spec = [0.90f32, 0.90f32, 0.90f32, 1.0f32];
+                                sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_DIFFUSE, mat_diff.as_ptr());
+                                sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_AMBIENT, mat_amb.as_ptr());
+                                sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_SPECULAR, mat_spec.as_ptr());
+                                sys::glMaterialf(sys::GL_FRONT_AND_BACK, sys::GL_SHININESS, 64.0);
+                                alpha_material = true;
+                            }
+                        } else if alpha_material {
                             let mat_diff = [1.0f32, 1.0f32, 1.0f32, 1.0f32];
                             let mat_amb = [0.55f32, 0.55f32, 0.58f32, 1.0f32];
                             let mat_spec = [0.35f32, 0.35f32, 0.35f32, 1.0f32];
@@ -554,61 +679,69 @@ impl RenderBackend for VitaGlBackend {
                             sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_AMBIENT, mat_amb.as_ptr());
                             sys::glMaterialfv(sys::GL_FRONT_AND_BACK, sys::GL_SPECULAR, mat_spec.as_ptr());
                             sys::glMaterialf(sys::GL_FRONT_AND_BACK, sys::GL_SHININESS, 20.0);
+                            alpha_material = false;
                         }
 
-                        // Blend mode
-                        match blend {
-                            blackbox_gfx::BlendMode::Opaque => {
-                                sys::glDisable(sys::GL_BLEND);
-                                sys::glDisable(sys::GL_ALPHA_TEST);
-                                sys::glDepthMask(1);
+                        // Blend mode — skipped when the draw's mode matches the cached
+                        // one: a repeat call re-runs the driver's state recompile.
+                        if last_blend != Some(blend) {
+                            match blend {
+                                blackbox_gfx::BlendMode::Opaque => {
+                                    sys::glDisable(sys::GL_BLEND);
+                                    sys::glDisable(sys::GL_ALPHA_TEST);
+                                    sys::glDepthMask(1);
+                                }
+                                blackbox_gfx::BlendMode::AlphaTest => {
+                                    // glAlphaTest does not survive the host's core-profile GL
+                                    // through Vita3K (the punch-through alpha is baked to 0/255
+                                    // at decode), so the cut-out runs on blending: a transparent
+                                    // pixel contributes nothing and the background survives.
+                                    sys::glEnable(sys::GL_BLEND);
+                                    sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE_MINUS_SRC_ALPHA);
+                                    sys::glEnable(sys::GL_ALPHA_TEST);
+                                    sys::glAlphaFunc(sys::GL_GREATER, 0.5);
+                                    sys::glDepthMask(1);
+                                }
+                                blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay => {
+                                    sys::glEnable(sys::GL_BLEND);
+                                    sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE_MINUS_SRC_ALPHA);
+                                    sys::glDisable(sys::GL_ALPHA_TEST);
+                                    sys::glDepthMask(0);
+                                }
+                                blackbox_gfx::BlendMode::Additive => {
+                                    sys::glEnable(sys::GL_BLEND);
+                                    sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE);
+                                    sys::glDisable(sys::GL_ALPHA_TEST);
+                                    sys::glDepthMask(0);
+                                }
+                                blackbox_gfx::BlendMode::Subtractive => {
+                                    sys::glEnable(sys::GL_BLEND);
+                                    sys::glBlendFunc(sys::GL_ZERO, sys::GL_ONE_MINUS_SRC_COLOR);
+                                    sys::glDisable(sys::GL_ALPHA_TEST);
+                                    sys::glDepthMask(0);
+                                }
                             }
-                            blackbox_gfx::BlendMode::AlphaTest => {
-                                // glAlphaTest does not survive the host's core-profile GL
-                                // through Vita3K (the punch-through alpha is baked to 0/255
-                                // at decode), so the cut-out runs on blending: a transparent
-                                // pixel contributes nothing and the background survives.
-                                sys::glEnable(sys::GL_BLEND);
-                                sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE_MINUS_SRC_ALPHA);
-                                sys::glEnable(sys::GL_ALPHA_TEST);
-                                sys::glAlphaFunc(sys::GL_GREATER, 0.5);
-                                sys::glDepthMask(1);
-                            }
-                            blackbox_gfx::BlendMode::AlphaBlend | blackbox_gfx::BlendMode::AlphaOverlay => {
-                                sys::glEnable(sys::GL_BLEND);
-                                sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE_MINUS_SRC_ALPHA);
-                                sys::glDisable(sys::GL_ALPHA_TEST);
-                                sys::glDepthMask(0);
-                            }
-                            blackbox_gfx::BlendMode::Additive => {
-                                sys::glEnable(sys::GL_BLEND);
-                                sys::glBlendFunc(sys::GL_SRC_ALPHA, sys::GL_ONE);
-                                sys::glDisable(sys::GL_ALPHA_TEST);
-                                sys::glDepthMask(0);
-                            }
-                            blackbox_gfx::BlendMode::Subtractive => {
-                                sys::glEnable(sys::GL_BLEND);
-                                sys::glBlendFunc(sys::GL_ZERO, sys::GL_ONE_MINUS_SRC_COLOR);
-                                sys::glDisable(sys::GL_ALPHA_TEST);
-                                sys::glDepthMask(0);
-                            }
+                            last_blend = Some(blend);
                         }
 
                         // Face culling
-                        if draw.two_sided {
-                            sys::glDisable(sys::GL_CULL_FACE);
-                        } else {
-                            sys::glEnable(sys::GL_CULL_FACE);
-                            sys::glCullFace(sys::GL_BACK);
+                        if last_two_sided != Some(draw.two_sided) {
+                            if draw.two_sided {
+                                sys::glDisable(sys::GL_CULL_FACE);
+                            } else {
+                                sys::glEnable(sys::GL_CULL_FACE);
+                                sys::glCullFace(sys::GL_BACK);
+                            }
+                            last_two_sided = Some(draw.two_sided);
                         }
 
                         // Disable dynamic lighting to avoid VitaGL FFP shader recompiler normal-pack rainbow artifacts
-                        sys::glDisable(sys::GL_LIGHTING);
+                        // (disabled once per frame in set_up_lighting's caller).
 
                         let index_offset = (draw.first_index as usize * 2) as *const c_void;
-                        DRAWN.fetch_add(1, Ordering::Relaxed);
+                        drawn_local += 1;
                         if pass == 0 {
-                            BACKDROP_DRAWS.fetch_add(1, Ordering::Relaxed);
+                            backdrop_draws_local += 1;
                         }
                         sys::glDrawElements(
                             sys::GL_TRIANGLES,
@@ -616,17 +749,18 @@ impl RenderBackend for VitaGlBackend {
                             sys::GL_UNSIGNED_SHORT,
                             index_offset,
                         );
-                        if sky_draw {
-                            sys::glFogf(sys::GL_FOG_START, crate::render_setup::FOG_START);
-                            sys::glFogf(sys::GL_FOG_END, crate::render_setup::FOG_END);
-                        }
                     }
-
-                    sys::glDisableClientState(sys::GL_VERTEX_ARRAY);
-                    sys::glDisableClientState(sys::GL_COLOR_ARRAY);
-                    sys::glDisableClientState(sys::GL_TEXTURE_COORD_ARRAY);
+                    // The sky-fog restore that used to follow every sky draw now
+                    // happens once, in the fog_sky cache, when the next world draw
+                    // leaves the sky range.
                 }
             }
+            sys::glDisableClientState(sys::GL_VERTEX_ARRAY);
+            sys::glDisableClientState(sys::GL_COLOR_ARRAY);
+            sys::glDisableClientState(sys::GL_TEXTURE_COORD_ARRAY);
+            DRAWN.store(drawn_local, Ordering::Relaxed);
+            BACKDROPS.store(backdrops_local, Ordering::Relaxed);
+            BACKDROP_DRAWS.store(backdrop_draws_local, Ordering::Relaxed);
 
             crate::backend::drain_errors();
 

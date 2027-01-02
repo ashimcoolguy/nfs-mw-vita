@@ -55,7 +55,9 @@ pub fn drawn(solid: &blackbox_solid::Solid) -> bool {
 pub struct PendingScenery {
     /// The library solid's name hash.
     pub key: u32,
-    transform: Mat4,
+    /// The instance's placement; the resolver drops sibling pendings of the same
+    /// instance (it waits on every LOD key, and whichever lands first places it).
+    pub transform: Mat4,
 }
 
 impl PendingScenery {
@@ -87,6 +89,7 @@ pub fn place_scenery(
     library: &HashMap<u32, MeshHandle>,
     instances: &mut Vec<Instance>,
     pendings: &mut Vec<PendingScenery>,
+    placed_keys: &mut HashSet<u32>,
 ) -> (usize, usize) {
     let rules = &blackbox_scenery::layout::MOST_WANTED.visibility;
     let mut placed = 0usize;
@@ -98,23 +101,43 @@ pub fn place_scenery(
                 continue;
             }
             let Some(info) = scenery.info_of(inst) else { continue };
-            let Some(&key) = info.solid_keys.first() else { continue };
-            let Some(&mesh) = own.get(&key).or_else(|| library.get(&key)) else {
-                pendings.push(PendingScenery { key, transform: Mat4::from_cols_array_2d(&inst.matrix_columns()) });
+            // The PC tries every solid key (its LODs, highest detail first) and places
+            // the first that resolves; a mesh missing from one shared set lives in
+            // another (or in a later LOD). Nothing resolves now: the instance waits on
+            // every key — whichever shared set uploads first places it.
+            let mut mesh = None;
+            for &key in &info.solid_keys {
+                if key == 0 {
+                    continue;
+                }
+                if let Some(found) = own.get(&key).or_else(|| library.get(&key)) {
+                    mesh = Some((key, *found));
+                    break;
+                }
+            }
+            let transform = Mat4::from_cols_array_2d(&inst.matrix_columns());
+            if let Some((key, mesh)) = mesh {
+                placed_keys.insert(key);
+                instances.push(Instance {
+                    mesh,
+                    transform,
+                    key: InstanceKey::TRANSIENT,
+                    shadow: Default::default(),
+                    emission: 1.0,
+                    environment_occlusion: 0.0,
+                    forward_speed: 0.0,
+                    owner_key: InstanceKey::TRANSIENT,
+                    flip_winding: false,
+                });
+                placed += 1;
                 continue;
-            };
-            instances.push(Instance {
-                mesh,
-                transform: Mat4::from_cols_array_2d(&inst.matrix_columns()),
-                key: InstanceKey::TRANSIENT,
-                shadow: Default::default(),
-                emission: 1.0,
-                environment_occlusion: 0.0,
-                forward_speed: 0.0,
-                owner_key: InstanceKey::TRANSIENT,
-                flip_winding: false,
-            });
-            placed += 1;
+            }
+            for &key in &info.solid_keys {
+                if key == 0 {
+                    continue;
+                }
+                pendings.push(PendingScenery { key, transform });
+            }
         }
     }
     (placed, hidden)
@@ -198,7 +221,8 @@ fn upload_section(
     }
     // Every scenery instance the player view draws: its highest-detail solid with its
     // authored matrix, on the section's own meshes or the shared library.
-    let _ = place_scenery(data, &own, library, instances, pendings);
+    let mut placed_keys = HashSet::new();
+    let _ = place_scenery(data, &own, library, instances, pendings, &mut placed_keys);
 }
 
 /// The scene-side alias the tile stream calls: one tile's upload (textures it owns,
