@@ -78,6 +78,16 @@ unsafe extern "C" {
     pub fn sceCtrlPeekBufferPositive(port: i32, pad: *mut SceCtrlData, count: i32) -> i32;
 }
 
+// SceAudioOut
+pub const SCE_AUDIO_OUT_PORT_TYPE_MAIN: i32 = 0;
+pub const SCE_AUDIO_OUT_MODE_STEREO: i32 = 1;
+
+unsafe extern "C" {
+    pub fn sceAudioOutOpenPort(port_type: i32, len: i32, freq: i32, mode: i32) -> i32;
+    pub fn sceAudioOutReleasePort(port: i32) -> i32;
+    pub fn sceAudioOutOutput(port: i32, buf: *const c_void) -> i32;
+}
+
 // OpenGL ES 2.0 & vitaGL
 pub const GL_DEPTH_BUFFER_BIT: u32 = 0x00000100;
 pub const GL_COLOR_BUFFER_BIT: u32 = 0x00004000;

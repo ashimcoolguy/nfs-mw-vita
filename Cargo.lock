@@ -4482,9 +4482,12 @@ name = "nfsmw-vita"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blackbox-attrib",
+ "blackbox-carsound",
  "blackbox-chunk",
  "blackbox-collision",
  "blackbox-gfx",
+ "blackbox-ginsu",
  "blackbox-hash",
  "blackbox-scene",
  "blackbox-scenery",

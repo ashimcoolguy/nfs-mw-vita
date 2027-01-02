@@ -1,6 +1,7 @@
 //! Main entry point for NFS: Most Wanted on PS Vita.
 #![allow(unused_imports, dead_code)]
 
+mod audio;
 mod backend;
 mod drive;
 mod loader;
@@ -108,6 +109,9 @@ fn main() {
 
     // Garage view instances (static orbit camera) until X enters the drive.
     let garage_instances = model.instances.clone();
+
+    // The car's engine sound: loops and controller load once; silence until the drive starts.
+    let mut engine_audio = audio::Audio::start(&dir);
 
     // The world around the spawn tile.
     let mut world_instances: Vec<blackbox_gfx::Instance> = Vec::new();
@@ -242,6 +246,9 @@ fn main() {
                     }
                     tiles = Some(stream);
                     drive = Some(state);
+                    if let Some(audio) = engine_audio.as_mut() {
+                        audio.begin_drive();
+                    }
                 }
                 None => crate::log!("[NFSMW-VITA] World index failed"),
             }
@@ -252,6 +259,9 @@ fn main() {
             drive_ground = None;
             world_instances.clear();
             tiles = None;
+            if let Some(audio) = engine_audio.as_mut() {
+                audio.end_drive();
+            }
         }
 
         if let Some(state) = drive.as_mut() {
@@ -266,6 +276,9 @@ fn main() {
             match drive_ground.as_ref() {
                 Some(ground) => state.step(&input, ground, frame_seconds),
                 None => state.step(&input, &SimGround::empty(), frame_seconds),
+            }
+            if let Some(audio) = engine_audio.as_mut() {
+                audio.update(frame_seconds, &state.car, &input);
             }
             // Right stick: orbit the camera around the car to look at the world.
             let rstick_x = (pad.rx as i32) - 128;

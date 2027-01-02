@@ -16,6 +16,9 @@ blackbox-scene = { path = "../../libs/blackbox-scene" }
 blackbox-vehicle = { path = "../../libs/blackbox-vehicle" }
 blackbox-collision = { path = "../../libs/blackbox-collision" }
 blackbox-scenery = { path = "../../libs/blackbox-scenery" }
+blackbox-attrib.workspace = true
+blackbox-carsound = { path = "../../libs/blackbox-carsound" }
+blackbox-ginsu = { path = "../../libs/blackbox-ginsu" }
 blackbox-hash.workspace = true
 nfsmw-data = { path = "../nfsmw-data" }
 nfsmw-sim = { path = "../nfsmw-sim" }
