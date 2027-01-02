@@ -8,10 +8,24 @@ use blackbox_gfx::{Instance, InstanceKey, MeshHandle, RenderBackend};
 use blackbox_vehicle::{GroundHit, SurfaceGrip, Vehicle};
 use game_install::GameDir;
 use glam::{Mat3, Mat4, Quat, Vec3};
+use nfsmw_data::car::{Corner, WheelPose};
 use nfsmw_data::world::{SectionData, WorldIndex, load_section};
 use nfsmw_sim::InputState;
 
 use crate::loader::LoadedModel;
+
+/// Model wheel corner (0 front left, 1 front right, 2 rear right, 3 rear left) of each
+/// library wheel index (0 front left, 1 front right, 2 rear left, 3 rear right).
+const CORNER_OF_WHEEL: [usize; 4] = [0, 1, 3, 2];
+/// The largest roll a wheel is drawn to make in one physics step (17 degrees).
+const ROLL_CAP: f32 = 17.0 * std::f32::consts::PI / 180.0;
+
+/// One drawn part of the car: its corner and whether it is the brake (steers, doesn't spin).
+#[derive(Debug, Clone, Copy)]
+struct CarPart {
+    corner: usize,
+    brake: bool,
+}
 
 /// The vehicle world's ground: the resident sections' collision packs (the game's own
 /// road surfaces, barriers and steep faces), ray-cast through `CollisionWorld` — the same
@@ -124,10 +138,14 @@ pub struct DriveState {
     spawn_z: f32,
     /// The assembled car model's instances, re-based onto the physics body each frame.
     pub body: Vec<Instance>,
-    /// Body-frame indices of the front wheel instances (corners 0 and 1), for steering.
-    front_wheels: [usize; 2],
-    /// Body-frame indices of the rear wheel instances (corners 2 and 3), which roll only.
-    rear_wheels: [usize; 2],
+    /// The corner and brake flag of each body instance, `None` for the body panels.
+    parts: Vec<Option<CarPart>>,
+    /// The wheel and brake mounts, when the assembly has the ecar wheel record.
+    rigs: Option<[Corner; 4]>,
+    /// The car's floor lift, applied to posed wheel transforms.
+    lift: Mat4,
+    /// Drawn roll angle of each corner (radians, within one turn).
+    spin: [f32; 4],
 }
 
 impl DriveState {
@@ -149,28 +167,22 @@ impl DriveState {
             car.place(Vec3::new(spawn[0], spawn[1] + 1.0, spawn[2]), Quat::IDENTITY);
         }
         // Which instances are the wheels: the assembly labels them by corner.
-        let mut front = [usize::MAX; 2];
-        let mut rear = [usize::MAX; 2];
-        let mut f = 0;
-        let mut r = 0;
-        for (i, corner) in model.corners.iter().enumerate() {
-            let Some(corner) = corner else { continue };
-            if *corner < 2 && f < 2 {
-                front[f] = i;
-                f += 1;
-            } else if *corner >= 2 && r < 2 {
-                rear[r] = i;
-                r += 1;
-            }
-        }
+        let parts = model
+            .corners
+            .iter()
+            .zip(&model.brakes)
+            .map(|(corner, &brake)| corner.map(|corner| CarPart { corner, brake }))
+            .collect();
         Self {
             car,
             wall_spec: walls,
             pending_time: 0.0,
             spawn_z: ground_z,
             body: model.instances.clone(),
-            front_wheels: front,
-            rear_wheels: rear,
+            parts,
+            rigs: model.corner_rigs,
+            lift: model.lift,
+            spin: [0.0; 4],
         }
     }
 
@@ -185,6 +197,12 @@ impl DriveState {
             let previous = self.car.body().position;
             self.car.step(blackbox_vehicle::FIXED_STEP, input, ground);
             self.resolve_walls(previous, ground);
+            for (corner, &wheel) in CORNER_OF_WHEEL.iter().enumerate() {
+                let rate = self.car.wheel(wheel).angular_velocity;
+                let delta = (rate * blackbox_vehicle::FIXED_STEP).clamp(-ROLL_CAP, ROLL_CAP);
+                let next = self.spin[corner] + delta;
+                self.spin[corner] = if next.is_finite() { next % std::f32::consts::TAU } else { 0.0 };
+            }
         }
     }
 
@@ -266,34 +284,25 @@ impl DriveState {
         let _ = self.car.body_mut().react_plane_at(&plane, &params, Some(centre));
     }
 
-    /// The posed instances for a frame: the body in world space, the front wheels turned by
-    /// the steering, all four spun by their roll (the physics tracks none of that, so the
-    /// visual spin is the speed over the wheel radius).
+    /// The posed instances for a frame: the body in world space, the wheels and brakes
+    /// steered and rolled through the assembly's corner rigs (the library steers + = right,
+    /// the model + = left).
     pub fn posed(&self) -> Vec<Instance> {
         let car_transform = self.transform();
         let angles = self.car.wheel_angles();
-        let speed = self.car.forward_speed();
-        // The wheel solid's radius is roughly half its height; the visual spin per frame.
-        let spin = speed * blackbox_vehicle::FIXED_STEP / 0.32;
+        let steer = [-angles.left, -angles.right, 0.0, 0.0];
         let mut out = Vec::with_capacity(self.body.len());
-        for (i, inst) in self.body.iter().enumerate() {
+        for (inst, part) in self.body.iter().zip(&self.parts) {
             let mut posed = *inst;
-            posed.transform = car_transform * posed.transform;
-            if self.front_wheels.contains(&i) {
-                // Steering: rotate about the physics up axis through the wheel's own centre.
-                // The angles are already radians (+ = right); about the vertical through the
-                // wheel's own centre, negative because the render +z turn to the left.
-                let angle = if i == self.front_wheels[0] { angles.left } else { angles.right };
-                let pivot = posed.transform.w_axis.truncate();
-                let turn = Mat4::from_translation(pivot)
-                    * Mat4::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), -angle)
-                    * Mat4::from_translation(-pivot);
-                posed.transform = turn * posed.transform;
-            } else if self.rear_wheels.contains(&i) {
-                let roll = Mat4::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), 0.0);
-                let _ = roll;
-            }
-            let _ = spin;
+            let local = match (part, &self.rigs) {
+                (Some(part), Some(rigs)) => {
+                    let pose = WheelPose { steer: steer[part.corner], spin: self.spin[part.corner], travel: 0.0 };
+                    let (wheel, brake) = rigs[part.corner].posed(pose);
+                    self.lift * if part.brake { brake } else { wheel }
+                }
+                _ => inst.transform,
+            };
+            posed.transform = car_transform * local;
             out.push(posed);
         }
         out

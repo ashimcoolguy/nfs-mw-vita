@@ -21,6 +21,12 @@ pub struct LoadedModel {
     pub instances: Vec<Instance>,
     /// The wheel corner each instance belongs to (0 front left .. 3 rear left), `None` for the body.
     pub corners: Vec<Option<usize>>,
+    /// Whether each instance is its corner's brake (rather than its wheel).
+    pub brakes: Vec<bool>,
+    /// The wheel and brake mounts, to pose steering and roll while driving.
+    pub corner_rigs: Option<[car::Corner; 4]>,
+    /// The assembled car's lift onto the floor (`floor_height`), applied before the car transform.
+    pub lift: Mat4,
 }
 
 /// The install's root as a `GameDir` (case-insensitive VFS over `ux0:data/nfsmw`).
@@ -133,6 +139,7 @@ pub fn load_car(backend: &mut dyn RenderBackend, dir: &GameDir, car_name: &str) 
     let textures = upload_textures(backend, &model);
     let mut instances = Vec::new();
     let mut corners = Vec::new();
+    let mut brakes = Vec::new();
     // Car space puts the wheels' contact patch below the origin: lift it so the tyres rest on z = 0.
     let lift = Mat4::from_translation(Vec3::Z * model.floor_height);
     for placement in &model.placements {
@@ -169,10 +176,11 @@ pub fn load_car(backend: &mut dyn RenderBackend, dir: &GameDir, car_name: &str) 
             flip_winding,
         });
         corners.push(placement.corner);
+        brakes.push(placement.is_brake());
     }
     crate::log!("[NFSMW-VITA] Uploaded {} placements as meshes", instances.len());
 
-    Ok(LoadedModel { name: model.name, instances, corners })
+    Ok(LoadedModel { name: model.name, instances, corners, brakes, corner_rigs: model.corners, lift })
 }
 
 /// Upload every texture the assembled model uses, by name hash.
